@@ -1,0 +1,663 @@
+"""Steinberg 64-bit ``ARCH`` framing primitives and offset-relocating splicer for ``cprlib`` (L2W)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+import struct
+
+from .._core.archive_codec import build_archive_class_table, read_archive_object_header
+from .._core.codec import BinaryReader, encode_ascii_name, encode_bom_string
+from .._core.models import CprCorruptFileError, CprNotFoundError, CprValidationError
+
+_CLASS_CHAIN_BASE: int = 0xFFFFFFFFFFFFFFFE
+_CLASS_CHAIN_LEAF: int = 0xFFFFFFFFFFFFFFFF
+_CLASSREF_BIT: int = 1 << 63
+_MIN_OBJ_REF_OFFSET: int = 0x50
+
+
+@dataclass(frozen=True)
+class ArchObjectSpan:
+    """Span and canonical instance back-reference coordinate for one ``ARCH`` object."""
+
+    class_name: str
+    class_version: int
+    header_offset: int
+    payload_offset: int
+    end_offset: int
+
+    @property
+    def obj_ref(self) -> int:
+        """Canonical Steinberg 64-bit instance back-ref offset (``payload_offset - 8``)."""
+        return self.payload_offset - 8
+
+
+@dataclass(frozen=True)
+class ArchRelocationOp:
+    """Validated splice operation inside an ``Arrangement1`` ``ARCH`` payload."""
+
+    start: int
+    end: int
+    replacement: bytes
+    target_container_ref: int | None = None
+    child_count_offset: int | None = None
+    child_count_delta: int = 0
+    extra_track_map_entries: tuple[tuple[int, int], ...] = ()
+    class_remaps: tuple[tuple[int, int], ...] = ()
+
+
+def encode_arch_bom(text: str) -> bytes:
+    """Encode a Steinberg length-prefixed UTF-8 BOM string (``u32(0)`` for empty)."""
+    if not text:
+        return struct.pack(">I", 0)
+    return encode_bom_string(text)
+
+
+def encode_arch_inline_chain(classes: Sequence[tuple[str, int]], payload: bytes) -> bytes:
+    """Encode an inline ``ARCH`` class chain ``[(base, ver), ..., (leaf, ver)]`` + ``u64`` size + *payload*."""
+    if not classes:
+        raise CprValidationError("Inline ARCH class chain must contain at least one (class_name, version) pair")
+    parts: list[bytes] = []
+    last = len(classes) - 1
+    for idx, (cname, ver) in enumerate(classes):
+        marker = _CLASS_CHAIN_LEAF if idx == last else _CLASS_CHAIN_BASE
+        parts.append(struct.pack(">Q", marker))
+        parts.append(encode_ascii_name(cname))
+        parts.append(struct.pack(">H", ver))
+    parts.append(struct.pack(">Q", len(payload)))
+    parts.append(payload)
+    return b"".join(parts)
+
+
+def encode_arch_classref(class_offset: int, payload: bytes) -> bytes:
+    """Encode a 64-bit ``0x80...`` classref header + ``u64`` payload size + *payload*."""
+    if class_offset < 0 or class_offset >= _CLASSREF_BIT:
+        raise CprValidationError(f"Invalid ARCH class_offset: {class_offset!r}")
+    return struct.pack(">QQ", _CLASSREF_BIT | class_offset, len(payload)) + payload
+
+
+def collect_archive_objects(
+    arr: bytes,
+) -> tuple[dict[int, tuple[str, int]], dict[int, ArchObjectSpan]]:
+    """Index all inline class definitions and ``ARCH`` objects (by canonical ``obj_ref``) in *arr*."""
+    class_table = build_archive_class_table(arr)
+    objs: dict[int, ArchObjectSpan] = {}
+    total = len(arr)
+
+    for off in sorted(class_table):
+        oh = read_archive_object_header(arr, off, class_table)
+        if oh is not None and oh.end_offset <= total and oh.payload_offset >= 8:
+            span = ArchObjectSpan(oh.class_name, oh.class_version, oh.header_offset, oh.payload_offset, oh.end_offset)
+            # Keep the earliest header_offset in multi-class inline chains (e.g. GDocument->CmObject->PArrangement)
+            objs.setdefault(span.obj_ref, span)
+
+    skip_inline = _collect_classref_skip_intervals(objs)
+    ct_targets = set(class_table.keys())
+    pos = 0
+    limit = total - 16
+    while pos <= limit:
+        nxt = _skip_intervals(pos, skip_inline)
+        if nxt != pos:
+            pos = nxt
+            continue
+        if arr[pos] == 0x80 and arr[pos + 1] == 0 and arr[pos + 2] == 0 and arr[pos + 3] == 0:
+            target = struct.unpack_from(">Q", arr, pos)[0] & 0x7FFFFFFFFFFFFFFF
+            if target in ct_targets and target < pos:
+                oh = read_archive_object_header(arr, pos, class_table)
+                if oh is not None and oh.end_offset <= total and oh.payload_offset >= 8:
+                    span = ArchObjectSpan(
+                        oh.class_name, oh.class_version, oh.header_offset, oh.payload_offset, oh.end_offset
+                    )
+                    objs[span.obj_ref] = span
+                    if oh.class_name in _OPAQUE_RECORD_CLASSES or oh.class_name in _SCALAR_CLASSREF_SKIP_CLASSES:
+                        pos = oh.end_offset
+                        continue
+                    if oh.class_name == "VolumeCurveEvent":
+                        pos = min(oh.payload_offset + 18, oh.end_offset)
+                        continue
+                    if oh.class_name == "MAudioEvent":
+                        pos = min(oh.payload_offset + 26, oh.end_offset)
+                        continue
+                    pos += 16
+                    continue
+        pos += 1
+    return class_table, objs
+
+
+def locate_tempo_and_sig_refs(arr: bytes, class_table: dict[int, tuple[str, int]]) -> tuple[int, int]:
+    """Return canonical ``(tempo_obj_ref, sig_obj_ref)`` inside an ``Arrangement1`` payload."""
+    tempo_ref: int | None = None
+    sig_ref: int | None = None
+    for off, (cname, _ver) in sorted(class_table.items()):
+        if cname == "MTempoTrackEvent" and tempo_ref is None:
+            oh = read_archive_object_header(arr, off, class_table)
+            if oh is not None:
+                tempo_ref = oh.payload_offset - 8
+        elif cname == "MSignatureTrackEvent" and sig_ref is None:
+            oh = read_archive_object_header(arr, off, class_table)
+            if oh is not None:
+                sig_ref = oh.payload_offset - 8
+    if tempo_ref is None or sig_ref is None:
+        raise CprNotFoundError("Arrangement1 is missing MTempoTrackEvent or MSignatureTrackEvent")
+    return tempo_ref, sig_ref
+
+
+def locate_mtracklist_child_count_offset(arr: bytes, tl_payload_offset: int, tl_end_offset: int) -> int:
+    """Structurally locate the ``u32`` child-count field inside an ``MTrackList`` payload."""
+    reader = BinaryReader(arr, tl_payload_offset, tl_end_offset)
+    reader.read_bom_string()
+    # MTrackList fixed header after BOM name: u32(1) + f64(1.0) + u16(0) + u32(child_count)
+    count_off = reader.pos + 14
+    if count_off + 4 > tl_end_offset:
+        raise CprCorruptFileError(f"Truncated MTrackList header at offset 0x{tl_payload_offset:x}")
+    return count_off
+
+
+def locate_track_id_map(
+    arr: bytes,
+    class_table: dict[int, tuple[str, int]],
+) -> tuple[int, int, tuple[tuple[int, int], ...]]:
+    """Locate ``MRoot``'s Track-ID-to-Offset map immediately following ``MAutoFadeSetting``."""
+    af_off = next((off for off, (cname, _ver) in sorted(class_table.items()) if cname == "MAutoFadeSetting"), None)
+    if af_off is None:
+        raise CprNotFoundError("Arrangement1 is missing MAutoFadeSetting before Track-ID map")
+    af_hdr = read_archive_object_header(arr, af_off, class_table)
+    if af_hdr is None or af_hdr.end_offset + 10 > len(arr):
+        raise CprCorruptFileError("Invalid MAutoFadeSetting object header")
+    map_off = af_hdr.end_offset
+    count = struct.unpack_from(">H", arr, map_off)[0]
+    end_off = map_off + 2 + count * 10 + 8
+    if end_off > len(arr):
+        raise CprCorruptFileError(f"Track-ID map count {count} exceeds Arrangement1 bounds")
+    entries = tuple(
+        (
+            int(struct.unpack_from(">H", arr, map_off + 2 + i * 10)[0]),
+            int(struct.unpack_from(">Q", arr, map_off + 4 + i * 10)[0]),
+        )
+        for i in range(count)
+    )
+    return map_off, end_off, entries
+
+
+def _find_enclosing_size_offsets(
+    objs: dict[int, ArchObjectSpan],
+    start: int,
+    end: int,
+    target_container_ref: int | None,
+) -> list[int]:
+    enclosing: list[int] = []
+    target_span = objs.get(target_container_ref) if target_container_ref is not None else None
+    if target_container_ref is not None:
+        if target_span is None:
+            raise CprValidationError(f"Unknown target_container_ref 0x{target_container_ref:x}")
+        if not (target_span.payload_offset <= start <= target_span.end_offset and end <= target_span.end_offset):
+            raise CprValidationError(
+                f"target_container_ref 0x{target_container_ref:x} ({target_span.class_name}) "
+                f"does not enclose splice range [{start}, {end}]"
+            )
+    for ref_off, span in objs.items():
+        if start == end:
+            strictly_contains = span.payload_offset <= start < span.end_offset
+            is_target_or_ancestor = (
+                target_span is not None
+                and span.payload_offset <= target_span.header_offset
+                and target_span.end_offset <= span.end_offset
+            ) or (target_container_ref is not None and ref_off == target_container_ref)
+            if strictly_contains or is_target_or_ancestor:
+                enclosing.append(ref_off)
+        elif span.payload_offset <= start and end <= span.end_offset:
+            enclosing.append(ref_off)
+    return enclosing
+
+
+_OPAQUE_RECORD_CLASSES: frozenset[str] = frozenset(
+    {
+        "FAttributes",
+        "MAudioTrack",
+        "PMarkerAttributeSettings",
+        "ChordPadsModelCubaseWrapper",
+        "ElastiquePreset",
+        "PTrackIconData",
+        "UColorSet",
+        "PArrangeSetup",
+    }
+)
+
+_NON_REF_LEAF_CLASSES: frozenset[str] = frozenset(
+    {
+        "AudioFile",
+        "AClusterSegment",
+        "PGridDefinition",
+        "PAudioWarpScale",
+        "MHitPointEvent",
+        "FNPath",
+        "MLinearInterpolator",
+        "MTrack",
+        "MAutomationTrack",
+        "MAutoFadeSetting",
+        "PersistentSoundProfiles",
+        "ProjectLyricsSettings",
+        "MTempoTrackEvent",
+        "MSignatureTrackEvent",
+        "VolumeCurveDataNode",
+        "VolumeCurveEvent",
+        "MParamEventCurveRationalBezier",
+        "GTree",
+        "GTreeEntry",
+        "CmString",
+    }
+)
+
+
+def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _skip_intervals(pos: int, intervals: Sequence[tuple[int, int]]) -> int:
+    for s, e in intervals:
+        if s <= pos < e:
+            return e
+        if s > pos:
+            break
+    return pos
+
+
+_SCALAR_CLASSREF_SKIP_CLASSES: frozenset[str] = frozenset(
+    {
+        "MParamEventCurveRationalBezier",
+        "MLinearInterpolator",
+        "AudioFile",
+        "FNPath",
+    }
+)
+
+
+def _collect_classref_skip_intervals(objs: dict[int, ArchObjectSpan]) -> list[tuple[int, int]]:
+    raw: list[tuple[int, int]] = []
+    for span in objs.values():
+        if span.end_offset <= span.payload_offset:
+            continue
+        if span.class_name in _OPAQUE_RECORD_CLASSES or span.class_name in _SCALAR_CLASSREF_SKIP_CLASSES:
+            raw.append((span.payload_offset, span.end_offset))
+        elif span.class_name == "VolumeCurveEvent":
+            raw.append((span.payload_offset, min(span.payload_offset + 18, span.end_offset)))
+        elif span.class_name == "MAudioEvent":
+            raw.append((span.payload_offset, min(span.payload_offset + 26, span.end_offset)))
+    return _merge_intervals(raw)
+
+
+def _collect_opaque_intervals(objs: dict[int, ArchObjectSpan]) -> list[tuple[int, int]]:
+    raw = [
+        (span.payload_offset, span.end_offset)
+        for span in objs.values()
+        if span.class_name in _OPAQUE_RECORD_CLASSES and span.end_offset > span.payload_offset
+    ]
+    return _merge_intervals(raw)
+
+
+def _collect_backref_skip_intervals(
+    objs: dict[int, ArchObjectSpan],
+    opaque: Sequence[tuple[int, int]],
+    map_range: tuple[int, int],
+) -> list[tuple[int, int]]:
+    raw: list[tuple[int, int]] = list(opaque)
+    if map_range[0] < map_range[1]:
+        raw.append(map_range)
+    for span in objs.values():
+        if span.end_offset <= span.payload_offset:
+            continue
+        if span.class_name in _NON_REF_LEAF_CLASSES:
+            raw.append((span.payload_offset, span.end_offset))
+        elif span.class_name == "MAudioEvent" and span.end_offset - span.payload_offset >= 26:
+            raw.append((span.payload_offset, span.payload_offset + 26))
+    return _merge_intervals(raw)
+
+
+def _bom_pair_ref_offsets(arr: bytes, span: ArchObjectSpan) -> tuple[int, ...]:
+    """Return ``(tempo_ref_off, sig_ref_off)`` after a leading BOM string + 4-byte flags."""
+    try:
+        reader = BinaryReader(arr, span.payload_offset, span.end_offset)
+        reader.read_bom_string()
+    except CprCorruptFileError:
+        return ()
+    off = reader.pos + 4
+    if off + 16 <= span.end_offset:
+        return (off, off + 8)
+    return ()
+
+
+def _structural_ref_offsets_for_span(arr: bytes, span: ArchObjectSpan) -> tuple[int, ...]:
+    plen = span.end_offset - span.payload_offset
+    cname = span.class_name
+    if cname in ("GTreeEntry", "AudioCluster", "AClusterSegment") and plen >= 8:
+        return (span.payload_offset,)
+    if cname == "AudioFile" and plen >= 26:
+        return (span.payload_offset + 18,)
+    if cname == "MAudioEvent" and plen >= 34:
+        return (span.payload_offset + 26,)
+    if cname == "VolumeCurveDataNode" and plen >= 24:
+        return (span.payload_offset + 8, span.payload_offset + 16)
+    if cname in ("MListNode", "MAutomationNode", "PAudioClip"):
+        return _bom_pair_ref_offsets(arr, span)
+    if cname == "MFolderTrack" and plen >= 14:
+        hits: list[int] = []
+        pos = span.payload_offset
+        while True:
+            idx = arr.find(b"tGgF\x00\x12", pos, span.end_offset)
+            if idx < 0 or idx + 14 > span.end_offset:
+                break
+            hits.append(idx + 6)
+            pos = idx + 14
+        return tuple(hits)
+    return ()
+
+
+def _collect_structural_backrefs(
+    arr: bytes,
+    class_table: dict[int, tuple[str, int]],
+    objs: dict[int, ArchObjectSpan],
+    start: int,
+    end: int,
+) -> tuple[dict[int, int], tuple[int, int]]:
+    """Collect exact known back-ref positions (Track-ID map, Pool, AudioCluster/File/Segment, events, nodes)."""
+    exact: dict[int, int] = {}
+    obj_refs = set(objs.keys())
+    map_range = (len(arr), len(arr))
+
+    try:
+        map_off, map_end, entries = locate_track_id_map(arr, class_table)
+        map_range = (map_off, map_end)
+        for idx, (_tid, ref) in enumerate(entries):
+            pos = map_off + 4 + idx * 10
+            if pos >= end and ref in obj_refs:
+                if start <= ref < end:
+                    raise CprCorruptFileError(f"Splice deletes tracked object at 0x{ref:x} referenced in Track-ID map")
+                if ref >= end:
+                    exact[pos] = ref
+    except CprNotFoundError:
+        pass
+
+    for span in objs.values():
+        if span.end_offset <= end:
+            continue
+        for pos in _structural_ref_offsets_for_span(arr, span):
+            if pos >= end and pos + 8 <= len(arr):
+                val = struct.unpack_from(">Q", arr, pos)[0]
+                if val in obj_refs and val < pos:
+                    if start <= val < end:
+                        raise CprCorruptFileError(
+                            f"Splice deletes {objs[val].class_name!r} at 0x{val:x} referenced by {span.class_name!r}"
+                        )
+                    if val >= end:
+                        exact[pos] = val
+    return exact, map_range
+
+
+def _collect_classref_sites(
+    arr: bytes,
+    class_table: dict[int, tuple[str, int]],
+    opaque: Sequence[tuple[int, int]],
+    start: int,
+    end: int,
+    remap_map: dict[int, int],
+) -> list[tuple[int, int, bool]]:
+    ct_set = set(class_table.keys())
+    sites: list[tuple[int, int, bool]] = []
+    pos = 0
+    limit = len(arr) - 16
+    while pos <= limit:
+        if start <= pos < end:
+            pos = end
+            continue
+        nxt = _skip_intervals(pos, opaque)
+        if nxt != pos:
+            pos = nxt
+            continue
+        if arr[pos] == 0x80 and arr[pos + 1] == 0 and arr[pos + 2] == 0 and arr[pos + 3] == 0:
+            target = struct.unpack_from(">Q", arr, pos)[0] & 0x7FFFFFFFFFFFFFFF
+            if target in ct_set and target < pos:
+                oh = read_archive_object_header(arr, pos, class_table)
+                if oh is not None and oh.end_offset <= len(arr):
+                    if start <= target < end:
+                        if target in remap_map:
+                            sites.append((pos, remap_map[target], True))
+                        else:
+                            raise CprCorruptFileError(
+                                f"Splice deletes class {class_table[target][0]!r} at 0x{target:x} referenced from 0x{pos:x}"
+                            )
+                    elif target >= end:
+                        sites.append((pos, target, False))
+                    pos += 16
+                    continue
+        pos += 1
+    return sites
+
+
+def _collect_relocation_sites(
+    arr: bytes,
+    class_table: dict[int, tuple[str, int]],
+    objs: dict[int, ArchObjectSpan],
+    start: int,
+    end: int,
+    class_remaps: Sequence[tuple[int, int]] = (),
+) -> tuple[list[tuple[int, int, bool]], list[tuple[int, int]]]:
+    opaque = _collect_opaque_intervals(objs)
+    classref_skip = _collect_classref_skip_intervals(objs)
+    classref_sites = _collect_classref_sites(arr, class_table, classref_skip, start, end, dict(class_remaps))
+    exact_refs, map_range = _collect_structural_backrefs(arr, class_table, objs, start, end)
+    skip_for_backrefs = _collect_backref_skip_intervals(objs, opaque, map_range)
+    obj_refs = set(objs.keys())
+    pos = end
+    limit8 = len(arr) - 8
+    while pos <= limit8:
+        nxt = _skip_intervals(pos, skip_for_backrefs)
+        if nxt != pos:
+            pos = nxt
+            continue
+        if pos in exact_refs:
+            pos += 8
+            continue
+        if arr[pos] == 0 and arr[pos + 1] == 0 and arr[pos + 2] == 0 and arr[pos + 3] == 0:
+            val = struct.unpack_from(">Q", arr, pos)[0]
+            if _MIN_OBJ_REF_OFFSET <= val < pos and val in obj_refs and pos not in obj_refs:
+                # Guard against shifted-zero false match preceding a real multi-byte u64 offset (1..3 bytes ahead)
+                shifted = False
+                for shift in (1, 2, 3):
+                    if pos + shift + 8 <= len(arr) and arr[pos + shift : pos + shift + 4] == b"\x00\x00\x00\x00":
+                        vn = struct.unpack_from(">Q", arr, pos + shift)[0]
+                        if _MIN_OBJ_REF_OFFSET <= vn < pos + shift and vn in obj_refs:
+                            shifted = True
+                            break
+                if shifted:
+                    pos += 1
+                    continue
+                if start <= val < end:
+                    raise CprCorruptFileError(
+                        f"Splice deletes {objs[val].class_name!r} at 0x{val:x} referenced from 0x{pos:x}"
+                    )
+                if val >= end:
+                    exact_refs[pos] = val
+                pos += 8
+                continue
+        pos += 1
+    return classref_sites, sorted(exact_refs.items())
+
+
+def _prepare_track_map_append(
+    arr: bytes,
+    extra_entries: Sequence[tuple[int, int]],
+) -> tuple[int, int, int, bytes]:
+    for tid, ref in extra_entries:
+        if isinstance(tid, bool) or not isinstance(tid, int) or not (0 <= tid <= 0xFFFF):
+            raise CprValidationError(f"Track-ID map entry ID must be uint16, got {tid!r}")
+        if isinstance(ref, bool) or not isinstance(ref, int) or not (0 <= ref <= 0xFFFFFFFFFFFFFFFF):
+            raise CprValidationError(f"Track-ID map entry ref must be uint64, got {ref!r}")
+    class_table = build_archive_class_table(arr)
+    map_off, _map_end, entries = locate_track_id_map(arr, class_table)
+    new_count = len(entries) + len(extra_entries)
+    if new_count > 0xFFFF:
+        raise CprValidationError(f"Track-ID map overflow ({new_count} entries)")
+    ins_at = map_off + 2 + len(entries) * 10
+    extra_bytes = b"".join(struct.pack(">HQ", tid, ref) for tid, ref in extra_entries)
+    return map_off, new_count, ins_at, extra_bytes
+
+
+def _validate_child_count_op(arr: bytes, op: ArchRelocationOp) -> None:
+    if op.child_count_offset is None:
+        return
+    if isinstance(op.child_count_offset, bool) or not isinstance(op.child_count_offset, int):
+        raise CprValidationError(f"child_count_offset must be an integer, got {op.child_count_offset!r}")
+    if isinstance(op.child_count_delta, bool) or not isinstance(op.child_count_delta, int):
+        raise CprValidationError(f"child_count_delta must be an integer, got {op.child_count_delta!r}")
+    if not (0 <= op.child_count_offset <= len(arr) - 4):
+        raise CprValidationError(f"child_count_offset 0x{op.child_count_offset:x} out of bounds")
+    if op.start < op.child_count_offset + 4 and op.child_count_offset < op.end:
+        raise CprValidationError(
+            f"child_count_offset 0x{op.child_count_offset:x} overlaps deleted splice range [{op.start}, {op.end})"
+        )
+
+
+def splice_arrangement_bytes(arr: bytes, op: ArchRelocationOp) -> bytes:
+    """Splice ``arr[op.start:op.end] = op.replacement`` and relocate all 64-bit ``ARCH`` references."""
+    if op.start < 0 or op.end < op.start or op.end > len(arr):
+        raise CprValidationError(f"Invalid splice range [{op.start}, {op.end}] for {len(arr)}-byte Arrangement1")
+    _validate_child_count_op(arr, op)
+    class_table, objs = collect_archive_objects(arr)
+    pa = read_archive_object_header(arr, 0, class_table)
+    if pa is None or pa.class_name != "PArrangement" or pa.end_offset != len(arr):
+        raise CprCorruptFileError("Arrangement1 root PArrangement header is missing or truncated")
+
+    delta = len(op.replacement) - (op.end - op.start)
+    enclosing = _find_enclosing_size_offsets(objs, op.start, op.end, op.target_container_ref)
+    classref_sites, backref_sites = _collect_relocation_sites(
+        arr, class_table, objs, op.start, op.end, op.class_remaps
+    )
+
+    out = bytearray(arr[: op.start] + op.replacement + arr[op.end :])
+
+    def _map_pos(p: int) -> int:
+        return p if p < op.start else p + delta
+
+    for sz_off in enclosing:
+        np = _map_pos(sz_off)
+        old_sz = struct.unpack_from(">Q", out, np)[0]
+        if old_sz + delta < 0:
+            raise CprCorruptFileError(f"Negative ARCH payload size at 0x{np:x}")
+        struct.pack_into(">Q", out, np, old_sz + delta)
+
+    if op.child_count_offset is not None and op.child_count_delta != 0:
+        cnt_off = _map_pos(op.child_count_offset)
+        old_cnt = struct.unpack_from(">I", out, cnt_off)[0]
+        new_cnt = old_cnt + op.child_count_delta
+        if not (0 <= new_cnt <= 0xFFFFFFFF):
+            raise CprValidationError(f"Child count out of uint32 range ({new_cnt}) at 0x{cnt_off:x}")
+        struct.pack_into(">I", out, cnt_off, new_cnt)
+
+    for old_p, old_t, is_remap in classref_sites:
+        new_target = old_t if is_remap else (old_t + delta)
+        struct.pack_into(">Q", out, _map_pos(old_p), _CLASSREF_BIT | new_target)
+    for old_p, old_ref in backref_sites:
+        struct.pack_into(">Q", out, _map_pos(old_p), old_ref + delta)
+
+    result = bytes(out)
+    if op.extra_track_map_entries:
+        map_off, new_count, ins_at, extra_bytes = _prepare_track_map_append(result, op.extra_track_map_entries)
+        spliced = bytearray(
+            splice_arrangement_bytes(
+                result,
+                ArchRelocationOp(start=ins_at, end=ins_at, replacement=extra_bytes),
+            )
+        )
+        struct.pack_into(">H", spliced, map_off, new_count)
+        result = bytes(spliced)
+    pa_after = read_archive_object_header(result, 0, build_archive_class_table(result))
+    if pa_after is None or pa_after.end_offset != len(result):
+        raise CprCorruptFileError("Relocated Arrangement1 failed root PArrangement length validation")
+    return result
+
+
+def locate_pool_audio_folder(
+    arr: bytes,
+    class_table: dict[int, tuple[str, int]],
+) -> tuple[int, int, int, int, int]:
+    """Locate ``PPool → GTree → Media → Audio`` insertion metadata.
+
+    Returns ``(gte_class_off, audio_obj_ref, audio_count_off, insert_pos, media_flags_off)``.
+    """
+    ppool_off = next((o for o, (c, _) in sorted(class_table.items()) if c == "PPool"), None)
+    if ppool_off is None:
+        raise CprNotFoundError("Arrangement1 is missing PPool")
+    ppool = read_archive_object_header(arr, ppool_off, class_table)
+    if ppool is None:
+        raise CprCorruptFileError("Invalid PPool object header")
+    gtree = read_archive_object_header(arr, ppool.payload_offset, class_table, limit=ppool.end_offset)
+    if gtree is None or gtree.class_name != "GTree":
+        raise CprCorruptFileError("PPool is missing GTree child")
+    media = read_archive_object_header(arr, gtree.payload_offset, class_table, limit=gtree.end_offset)
+    if media is None or media.class_name != "GTreeEntry" or media.payload_size < 14:
+        raise CprCorruptFileError("GTree is missing root Media GTreeEntry")
+    gte_class_off = next(
+        (o for o, (c, _) in sorted(class_table.items()) if c == "GTreeEntry" and o <= media.header_offset),
+        media.header_offset,
+    )
+    media_flags_off = media.payload_offset + 8
+    cur = media.payload_offset + 14
+    media_children = struct.unpack_from(">I", arr, media.payload_offset + 10)[0]
+    for _ in range(media_children):
+        child = read_archive_object_header(arr, cur, class_table, limit=media.end_offset)
+        if child is None or child.class_name != "GTreeEntry" or child.payload_size < 14:
+            raise CprCorruptFileError(f"Invalid GTreeEntry child at 0x{cur:x}")
+        cnt_off = child.payload_offset + 10
+        child_cnt = struct.unpack_from(">I", arr, cnt_off)[0]
+        sub_cur = child.payload_offset + 14
+        for _ in range(child_cnt):
+            sub = read_archive_object_header(arr, sub_cur, class_table, limit=child.end_offset)
+            if sub is None:
+                raise CprCorruptFileError(f"Invalid Pool item GTreeEntry at 0x{sub_cur:x}")
+            sub_cur = sub.end_offset
+        folder_name = BinaryReader(arr, sub_cur, child.end_offset).read_bom_string()
+        if folder_name == "Audio":
+            return gte_class_off, child.payload_offset - 8, cnt_off, sub_cur, media_flags_off
+        cur = child.end_offset
+    raise CprNotFoundError("PPool GTree does not contain an 'Audio' folder entry")
+
+
+def insert_pool_clip_entries(arr: bytes, entries: Sequence[tuple[str, int]]) -> bytes:
+    """Insert ``(clip_name, clip_ref)`` entries into ``PPool → GTree → Media → Audio`` with full relocation."""
+    if not entries:
+        return arr
+    class_table = build_archive_class_table(arr)
+    gte_class_off, audio_ref, count_off, insert_pos, media_flags_off = locate_pool_audio_folder(arr, class_table)
+    # Build new GTreeEntry v3 items (each references clip_ref BEFORE PPool, so clip_ref < insert_pos stays unchanged!)
+    encoded = b"".join(
+        encode_arch_classref(
+            gte_class_off,
+            struct.pack(">QHI", clip_ref, 0x0263, 0) + encode_arch_bom(clip_name) + struct.pack(">I", 0),
+        )
+        for clip_name, clip_ref in entries
+    )
+    relocated = splice_arrangement_bytes(
+        arr,
+        ArchRelocationOp(
+            start=insert_pos,
+            end=insert_pos,
+            replacement=encoded,
+            target_container_ref=audio_ref,
+            child_count_offset=count_off,
+            child_count_delta=len(entries),
+        ),
+    )
+    # Mark Media root GTreeEntry flags as non-empty (0x0270)
+    out = bytearray(relocated)
+    struct.pack_into(">H", out, media_flags_off, 0x0270)
+    return bytes(out)

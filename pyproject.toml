@@ -1,0 +1,69 @@
+[project]
+name = "cprlib"
+dynamic = ["version"]
+description = "Pure-Python Cubase/Nuendo .cpr binary reader, record codec, diagnostics engine, and offline writer"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+keywords = ["cubase", "nuendo", "cpr", "audio", "daw", "vst3", "steinberg"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Sound/Audio",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/tphzz/cprlib"
+Repository = "https://github.com/tphzz/cprlib.git"
+Issues = "https://github.com/tphzz/cprlib/issues"
+
+[project.scripts]
+cprlib = "cprlib.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/cprlib/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cprlib"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/.github", "/uv.lock", "/dist"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.11.0",
+    "mypy>=1.15.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+ignore = [
+    "E501",
+    "B905",
+]
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_ignores = true
+files = ["src/cprlib"]

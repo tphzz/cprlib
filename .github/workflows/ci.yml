@@ -1,0 +1,70 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.13"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+      - name: Sync dev dependencies
+        run: uv sync --frozen --python ${{ matrix.python-version }}
+      - name: Ruff check
+        run: uv run --python ${{ matrix.python-version }} ruff check src tests
+      - name: Mypy check
+        run: uv run --python ${{ matrix.python-version }} mypy src
+      - name: Pytest
+        run: uv run --python ${{ matrix.python-version }} pytest -q
+      - name: Build & verify isolated wheel
+        shell: bash
+        env:
+          PY_VER: ${{ matrix.python-version }}
+        run: |
+          uv build
+          uv run --no-project --python "$PY_VER" python - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+
+          py_ver = os.environ["PY_VER"]
+          wheels = sorted(Path("dist").glob("cprlib-*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          whl = str(wheels[0])
+          subprocess.run(["uv", "run", "--no-project", "--python", py_ver, "--with", whl, "cprlib", "--help"], check=True)
+          smoke = (
+              "import cprlib; "
+              "from cprlib.lowlevel import CprRecord, parse_record, serialize_record; "
+              "rec = CprRecord(name='Volume', type_code=4, value=0.0); "
+              "parsed = parse_record(serialize_record(rec)); "
+              "assert parsed.name == 'Volume' and parsed.value == 0.0; "
+              "raw = cprlib.create_blank_cpr_bytes(sample_rate=48000.0, bit_depth=24, bpm=124.0); "
+              "sess = cprlib.CprSession.from_bytes(raw); "
+              "assert sess.info.is_64bit and abs(sess.info.bpm - 124.0) < 0.01; "
+              "print('Wheel smoke test OK:', cprlib.__version__)"
+          )
+          subprocess.run(["uv", "run", "--no-project", "--python", py_ver, "--with", whl, "python", "-c", smoke], check=True)
+          PY

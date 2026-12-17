@@ -1,0 +1,266 @@
+"""Pure-Python Cubase/Nuendo ``.cpr`` binary reader, patcher, zero-donor synthesizer, and diagnostics library.
+
+Primary entry points:
+- :class:`CprSession`: Inspect modern Cubase 12+ / Nuendo 12+ ``.cpr`` projects
+  (``CprSession.open(path)``), query settings, tracks, folders, audio events, pool clips,
+  mixer channels, inserts, timeline, and window view; edit via ``session.edit()``.
+- :class:`CprSessionBuilder` & :class:`CprSessionSpec`: Fluent zero-donor (or template-backed)
+  ``.cpr`` session builder with JSON spec serialization and Strip Silence clip deduplication.
+- :func:`write_offline_cpr_session` & :func:`create_blank_cpr_bytes`: Pure-Python offline batch
+  writer (zero-donor synthesis and existing template injection with full 64-bit ``ARCH`` relocation).
+- :class:`CprSessionEditor` & :class:`CprBuffer`: Transactional immutable-source session editing and
+  validated in-place patching (settings, fader volume, pre-gain, pan, phase, routing, inserts, clip gain/mute, window view).
+- Diagnostics: :func:`verify_cpr_container`, :func:`diff_cpr_sessions`, :func:`diff_cpr_records`, :func:`diff_cpr_bytes`.
+
+Companion namespaces:
+- ``cprlib.constants``: Format magics, record type/subtype codes, and verified unit scales.
+- ``cprlib.patches``: Validated bytes-to-bytes patch helpers.
+- ``cprlib.lowlevel``: Binary readers/writers, container framing, ``ARCH`` relocator, blueprints, and named-record AST codecs.
+"""
+
+from __future__ import annotations
+
+from ._core.models import (
+    CprAppVersion,
+    CprAudioEvent,
+    CprAutomationLane,
+    CprAutomationPoint,
+    CprByteRangeDiff,
+    CprChannel,
+    CprChannelEq,
+    CprColorEntry,
+    CprContainerCheckResult,
+    CprCorruptFileError,
+    CprDirectRouting,
+    CprDirectRoutingSlot,
+    CprEqBand,
+    CprError,
+    CprFolderNode,
+    CprHeaderInfo,
+    CprInsert,
+    CprLinkGroup,
+    CprMarker,
+    CprMidiCC,
+    CprMidiNote,
+    CprMidiPart,
+    CprNotFoundError,
+    CprPoolClip,
+    CprPreFilter,
+    CprRecord,
+    CprRecordDiff,
+    CprRelinkEntry,
+    CprRelinkReport,
+    CprRoutingEdge,
+    CprRoutingGraph,
+    CprRoutingNode,
+    CprSection,
+    CprSend,
+    CprSessionDiff,
+    CprSessionInfo,
+    CprSessionSettings,
+    CprSlotATrimInfo,
+    CprTempoEvent,
+    CprTimeline,
+    CprTimeSignatureEvent,
+    CprTrack,
+    CprUnsupportedVersionError,
+    CprValidationError,
+    CprVolumeCurveBezier,
+    CprVolumeCurvePoint,
+    CprWindowView,
+)
+from ._core.units import (
+    db_to_linear_gain,
+    db_to_pre_gain_raw,
+    db_to_raw_volume,
+    linear_gain_to_db,
+    pan_to_panner_blob,
+    panner_blob_to_pan,
+    pre_gain_raw_to_db,
+    raw_volume_to_db,
+    seconds_to_ticks,
+    ticks_to_seconds,
+)
+from ._parsing.graph_export import build_routing_graph, export_routing_json, export_routing_mermaid
+from ._parsing.plugins import (
+    decode_insert_state,
+    insert_state_hash,
+    register_plugin_decoder,
+    unregister_plugin_decoder,
+)
+from ._parsing.queries import (
+    build_folder_tree,
+    channel_for_track,
+    is_track_audible,
+    iter_tracks,
+    relink_check,
+    unused_audio_files,
+    used_audio_files,
+    vcas_for_track,
+)
+from ._patching.document import CprBuffer
+from ._patching.events import patch_event_gain, patch_event_mute, patch_event_volume_curve
+from ._patching.mixer import (
+    patch_channel_direct_routing,
+    patch_channel_pan,
+    patch_channel_phase,
+    patch_channel_pre_filter,
+    patch_channel_pre_gain,
+    patch_channel_routing,
+    patch_channel_volume,
+)
+from ._patching.plugins import (
+    patch_insert_active,
+    patch_insert_folder_bypass,
+    patch_insert_param,
+)
+from ._patching.settings import patch_session_settings
+from ._patching.tracks import deselect_all_tracks, patch_track_color
+from ._parsing.container import verify_cpr_container
+from ._patching.window_view import set_window_view
+from ._version import __version__
+from ._writing.media import write_placeholder_wav
+from ._writing.skeleton import create_blank_cpr_bytes
+from .builder import CprBusBuilder, CprSessionBuilder, CprSessionSpec, CprTrackBuilder, CprVcaBuilder
+from .diagnostics import diff_cpr_bytes, diff_cpr_records, diff_cpr_sessions
+from .editor import CprSessionEditor
+from .session import CprSession
+from .writer import (
+    OfflineAudioEventSpec,
+    OfflineAudioTrackRequest,
+    OfflineCprWriteRequest,
+    OfflineCprWriteResult,
+    OfflineFolderRequest,
+    OfflineFxChannelRequest,
+    OfflineGroupChannelRequest,
+    OfflineInsertSpec,
+    OfflineLinkGroupRequest,
+    OfflineMasterChannelSpec,
+    OfflineSendSpec,
+    OfflineVcaFaderRequest,
+    OfflineVolumeCurvePoint,
+    build_offline_cpr_bytes,
+    write_offline_cpr_session,
+)
+
+__all__ = [
+    "CprAppVersion",
+    "CprAudioEvent",
+    "CprAutomationLane",
+    "CprAutomationPoint",
+    "CprBuffer",
+    "CprBusBuilder",
+    "CprByteRangeDiff",
+    "CprChannel",
+    "CprChannelEq",
+    "CprColorEntry",
+    "CprContainerCheckResult",
+    "CprCorruptFileError",
+    "CprDirectRouting",
+    "CprDirectRoutingSlot",
+    "CprEqBand",
+    "CprError",
+    "CprFolderNode",
+    "CprHeaderInfo",
+    "CprInsert",
+    "CprLinkGroup",
+    "CprMarker",
+    "CprMidiCC",
+    "CprMidiNote",
+    "CprMidiPart",
+    "CprNotFoundError",
+    "CprPoolClip",
+    "CprPreFilter",
+    "CprRecord",
+    "CprRecordDiff",
+    "CprRelinkEntry",
+    "CprRelinkReport",
+    "CprRoutingEdge",
+    "CprRoutingGraph",
+    "CprRoutingNode",
+    "CprSection",
+    "CprSend",
+    "CprSession",
+    "CprSessionBuilder",
+    "CprSessionDiff",
+    "CprSessionEditor",
+    "CprSessionInfo",
+    "CprSessionSettings",
+    "CprSessionSpec",
+    "CprSlotATrimInfo",
+    "CprTempoEvent",
+    "CprTimeSignatureEvent",
+    "CprTimeline",
+    "CprTrack",
+    "CprTrackBuilder",
+    "CprUnsupportedVersionError",
+    "CprValidationError",
+    "CprVcaBuilder",
+    "CprVolumeCurveBezier",
+    "CprVolumeCurvePoint",
+    "CprWindowView",
+    "OfflineAudioEventSpec",
+    "OfflineAudioTrackRequest",
+    "OfflineCprWriteRequest",
+    "OfflineCprWriteResult",
+    "OfflineFolderRequest",
+    "OfflineFxChannelRequest",
+    "OfflineGroupChannelRequest",
+    "OfflineInsertSpec",
+    "OfflineLinkGroupRequest",
+    "OfflineMasterChannelSpec",
+    "OfflineSendSpec",
+    "OfflineVcaFaderRequest",
+    "OfflineVolumeCurvePoint",
+    "__version__",
+    "build_folder_tree",
+    "build_offline_cpr_bytes",
+    "build_routing_graph",
+    "channel_for_track",
+    "create_blank_cpr_bytes",
+    "db_to_linear_gain",
+    "db_to_pre_gain_raw",
+    "db_to_raw_volume",
+    "decode_insert_state",
+    "deselect_all_tracks",
+    "diff_cpr_bytes",
+    "diff_cpr_records",
+    "diff_cpr_sessions",
+    "export_routing_json",
+    "export_routing_mermaid",
+    "insert_state_hash",
+    "is_track_audible",
+    "iter_tracks",
+    "linear_gain_to_db",
+    "pan_to_panner_blob",
+    "panner_blob_to_pan",
+    "patch_channel_direct_routing",
+    "patch_channel_pan",
+    "patch_channel_phase",
+    "patch_channel_pre_filter",
+    "patch_channel_pre_gain",
+    "patch_channel_routing",
+    "patch_channel_volume",
+    "patch_event_gain",
+    "patch_event_mute",
+    "patch_event_volume_curve",
+    "patch_insert_active",
+    "patch_insert_folder_bypass",
+    "patch_insert_param",
+    "patch_session_settings",
+    "patch_track_color",
+    "pre_gain_raw_to_db",
+    "raw_volume_to_db",
+    "register_plugin_decoder",
+    "relink_check",
+    "seconds_to_ticks",
+    "set_window_view",
+    "ticks_to_seconds",
+    "unregister_plugin_decoder",
+    "unused_audio_files",
+    "used_audio_files",
+    "vcas_for_track",
+    "verify_cpr_container",
+    "write_offline_cpr_session",
+    "write_placeholder_wav",
+]

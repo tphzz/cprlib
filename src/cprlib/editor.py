@@ -1,0 +1,387 @@
+"""Fluent transactional immutable-source editor for Cubase/Nuendo ``.cpr`` sessions (L4)."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Literal
+
+from ._core.io import atomic_write_bytes, read_bytes_file
+from ._core.models import CprCorruptFileError, CprUnsupportedVersionError, CprVolumeCurvePoint
+from ._parsing.container import parse_cpr_container, verify_cpr_container
+from ._patching.events import patch_event_gain, patch_event_mute, patch_event_volume_curve
+from ._patching.mixer import (
+    patch_channel_direct_routing,
+    patch_channel_pan,
+    patch_channel_phase,
+    patch_channel_pre_filter,
+    patch_channel_pre_gain,
+    patch_channel_routing,
+    patch_channel_volume,
+)
+from ._patching.plugins import (
+    patch_insert_active,
+    patch_insert_folder_bypass,
+    patch_insert_param,
+)
+from ._patching.settings import patch_session_settings
+from ._patching.tracks import deselect_all_tracks, patch_track_color
+from ._patching.window_view import set_window_view
+from .writer import (
+    OfflineAudioTrackRequest,
+    OfflineCprWriteRequest,
+    OfflineFolderRequest,
+    OfflineFxChannelRequest,
+    OfflineGroupChannelRequest,
+    OfflineVcaFaderRequest,
+    build_offline_cpr_bytes,
+)
+
+
+class CprSessionEditor:
+    """Fluent transactional editor for applying surgical patches and structural additions to a ``.cpr`` buffer."""
+
+    def __init__(self, data: bytes) -> None:
+        raw = bytes(data)
+        header = parse_cpr_container(raw, allow_legacy=False)
+        if not header.is_64bit:
+            raise CprUnsupportedVersionError("CprSessionEditor requires a 64-bit RIF2 Cubase 12+ project")
+        check = verify_cpr_container(raw, allow_legacy=False)
+        if not check.ok:
+            raise CprCorruptFileError(f"Source .cpr failed container verification: {'; '.join(check.errors)}")
+        self._data: bytes = raw
+        self._snapshot: bytes | None = None
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> CprSessionEditor:
+        """Start an editing session from raw ``.cpr`` bytes."""
+        return cls(data)
+
+    @classmethod
+    def open(cls, path: Path | str) -> CprSessionEditor:
+        """Load a ``.cpr`` file into an immutable-source editing session."""
+        return cls(read_bytes_file(Path(path)))
+
+    def __enter__(self) -> CprSessionEditor:
+        self._snapshot = self._data
+        return self
+
+    def __exit__(self, exc_type: object, _exc: object, _tb: object) -> None:
+        if exc_type is not None and self._snapshot is not None:
+            self._data = self._snapshot
+        self._snapshot = None
+        return None
+
+    def set_settings(
+        self,
+        *,
+        sample_rate: float | None = None,
+        bit_depth: int | None = None,
+        pan_law_code: int | None = None,
+        frame_rate_code: int | None = None,
+        project_start_sec: float | None = None,
+        tempo_bpm: float | None = None,
+    ) -> CprSessionEditor:
+        """Patch session-level settings (sample rate, bit depth, pan law, frame rate, start offset, tempo)."""
+        self._data = patch_session_settings(
+            self._data,
+            sample_rate=sample_rate,
+            bit_depth=bit_depth,
+            pan_law_code=pan_law_code,
+            frame_rate_code=frame_rate_code,
+            project_start_sec=project_start_sec,
+            tempo_bpm=tempo_bpm,
+        )
+        return self
+
+    def set_window_view(
+        self,
+        view: Literal["project", "mixer"] = "project",
+        *,
+        vertical_scroll: int | None = 0,
+        zoom_left: float | None = 0.0,
+        deselect_tracks: bool = False,
+    ) -> CprSessionEditor:
+        """Set the active opening window (Project or MixConsole), vertical scroll, and timeline left zoom."""
+        self._data = set_window_view(
+            self._data,
+            view=view,
+            vertical_scroll=vertical_scroll,
+            zoom_left=zoom_left,
+            deselect_tracks=deselect_tracks,
+        )
+        return self
+
+    def deselect_all_tracks(self) -> CprSessionEditor:
+        """Clear track selection flags across the project."""
+        self._data = deselect_all_tracks(self._data)
+        return self
+
+    def set_track_color(
+        self,
+        track_name: str,
+        color_index: int,
+        *,
+        track_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Patch a track's palette color index (``braF``)."""
+        self._data = patch_track_color(self._data, track_name, color_index, track_index=track_index)
+        return self
+
+    def set_channel_volume(
+        self,
+        channel_name: str,
+        volume_db: float,
+        *,
+        channel_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Patch a mixer channel's fader volume in dB (updating both ``Value`` and ``AnchorValue``)."""
+        self._data = patch_channel_volume(self._data, channel_name, volume_db, channel_index=channel_index)
+        return self
+
+    def set_channel_pre_gain(
+        self,
+        channel_name: str,
+        pre_gain_db: float,
+        *,
+        channel_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Patch a mixer channel's Pre-Gain in dB."""
+        self._data = patch_channel_pre_gain(self._data, channel_name, pre_gain_db, channel_index=channel_index)
+        return self
+
+    def set_channel_phase(
+        self,
+        channel_name: str,
+        phase_invert: bool,
+        *,
+        channel_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Patch a mixer channel's phase polarity inversion."""
+        self._data = patch_channel_phase(self._data, channel_name, phase_invert, channel_index=channel_index)
+        return self
+
+    def set_channel_pan(
+        self,
+        channel_name: str,
+        pan: float,
+        *,
+        channel_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Patch a mixer channel's balance pan in ``[-1.0, +1.0]``."""
+        self._data = patch_channel_pan(self._data, channel_name, pan, channel_index=channel_index)
+        return self
+
+    def set_channel_routing(
+        self,
+        channel_name: str,
+        *,
+        output_bus_uid: int | None = None,
+        input_bus_uid: int | None = None,
+        channel_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Patch a mixer channel's output and/or input bus UID."""
+        self._data = patch_channel_routing(
+            self._data,
+            channel_name,
+            output_bus_uid=output_bus_uid,
+            input_bus_uid=input_bus_uid,
+            channel_index=channel_index,
+        )
+        return self
+
+    def set_channel_pre_filter(
+        self,
+        channel_name: str,
+        *,
+        low_cut_enabled: bool | None = None,
+        low_cut_freq_hz: float | None = None,
+        low_cut_slope_db: int | None = None,
+        high_cut_enabled: bool | None = None,
+        high_cut_freq_hz: float | None = None,
+        high_cut_slope_db: int | None = None,
+        bypassed: bool | None = None,
+        channel_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Patch a mixer channel's Pre section Low-Cut (HPF) and/or High-Cut (LPF) filter settings."""
+        self._data = patch_channel_pre_filter(
+            self._data,
+            channel_name,
+            low_cut_enabled=low_cut_enabled,
+            low_cut_freq_hz=low_cut_freq_hz,
+            low_cut_slope_db=low_cut_slope_db,
+            high_cut_enabled=high_cut_enabled,
+            high_cut_freq_hz=high_cut_freq_hz,
+            high_cut_slope_db=high_cut_slope_db,
+            bypassed=bypassed,
+            channel_index=channel_index,
+        )
+        return self
+
+    def set_channel_direct_routing(
+        self,
+        channel_name: str,
+        *,
+        output_bus_enabled: bool | None = None,
+        summing_mode: bool | None = None,
+        bypassed: bool | None = None,
+        slot_outputs: Mapping[int, int] | None = None,
+        channel_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Patch Direct Routing flags and slot destination bus UIDs (slots ``1..7`` = UI Slots 2..8; Slot 0 via :meth:`set_channel_routing`)."""
+        self._data = patch_channel_direct_routing(
+            self._data,
+            channel_name,
+            output_bus_enabled=output_bus_enabled,
+            summing_mode=summing_mode,
+            bypassed=bypassed,
+            slot_outputs=slot_outputs,
+            channel_index=channel_index,
+        )
+        return self
+
+    def set_insert_active(
+        self,
+        channel_name: str,
+        slot_index: int,
+        active: bool,
+        *,
+        channel_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Enable or bypass one VST3 insert slot."""
+        self._data = patch_insert_active(self._data, channel_name, slot_index, active, channel_index=channel_index)
+        return self
+
+    def set_insert_folder_bypass(
+        self,
+        channel_name: str,
+        bypassed: bool,
+        *,
+        channel_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Set a channel's insert-rack global bypass state."""
+        self._data = patch_insert_folder_bypass(self._data, channel_name, bypassed, channel_index=channel_index)
+        return self
+
+    def set_insert_param(
+        self,
+        channel_name: str,
+        slot_index: int,
+        param_name: str,
+        value: float,
+        *,
+        channel_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Patch a supported VST3 insert parameter (e.g. TrackControl Trim or StudioEQ)."""
+        self._data = patch_insert_param(
+            self._data, channel_name, slot_index, param_name, value, channel_index=channel_index
+        )
+        return self
+
+    def set_event_gain(
+        self,
+        track_name: str,
+        event_index: int,
+        gain_db: float,
+        *,
+        track_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Patch one audio event's Clip Gain in dB."""
+        self._data = patch_event_gain(self._data, track_name, event_index, gain_db, track_index=track_index)
+        return self
+
+    def set_event_mute(
+        self,
+        track_name: str,
+        event_index: int,
+        muted: bool,
+        *,
+        track_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Patch one audio event's mute state."""
+        self._data = patch_event_mute(self._data, track_name, event_index, muted, track_index=track_index)
+        return self
+
+    def set_event_volume_curve(
+        self,
+        track_name: str,
+        event_index: int,
+        points: Sequence[CprVolumeCurvePoint],
+        *,
+        track_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Replace one audio event's dynamic Event Volume Curve (``VolumeCurveDataNode``)."""
+        self._data = patch_event_volume_curve(self._data, track_name, event_index, points, track_index=track_index)
+        return self
+
+    def add_folder(
+        self,
+        name: str,
+        *,
+        parent_folder: str | None = None,
+        color_index: int | None = None,
+        expanded: bool = True,
+    ) -> CprSessionEditor:
+        """Insert a new user Folder Track with full 64-bit ``ARCH`` relocation."""
+        req = OfflineCprWriteRequest(
+            template_bytes=self._data,
+            folders=(OfflineFolderRequest(name=name, parent_folder=parent_folder, color_index=color_index, expanded=expanded),),
+            initial_view=None,
+            deselect_tracks=False,
+        )
+        self._data, _ = build_offline_cpr_bytes(req)
+        return self
+
+    def add_audio_track(self, track: OfflineAudioTrackRequest) -> CprSessionEditor:
+        """Insert a new Mono/Stereo Audio Track (and any events/Pool clips) with full 64-bit ``ARCH`` relocation."""
+        req = OfflineCprWriteRequest(
+            template_bytes=self._data,
+            tracks=(track,),
+            initial_view=None,
+            deselect_tracks=False,
+        )
+        self._data, _ = build_offline_cpr_bytes(req)
+        return self
+
+    def add_group_channel(self, group: OfflineGroupChannelRequest) -> CprSessionEditor:
+        """Insert a new Mono/Stereo Group Channel (``Type=2``) with full 64-bit ``ARCH`` relocation."""
+        req = OfflineCprWriteRequest(
+            template_bytes=self._data,
+            group_channels=(group,),
+            initial_view=None,
+            deselect_tracks=False,
+        )
+        self._data, _ = build_offline_cpr_bytes(req)
+        return self
+
+    def add_fx_channel(self, fx: OfflineFxChannelRequest) -> CprSessionEditor:
+        """Insert a new Mono/Stereo FX Channel (``Type=6``) with full 64-bit ``ARCH`` relocation."""
+        req = OfflineCprWriteRequest(
+            template_bytes=self._data,
+            fx_channels=(fx,),
+            initial_view=None,
+            deselect_tracks=False,
+        )
+        self._data, _ = build_offline_cpr_bytes(req)
+        return self
+
+    def add_vca_fader(self, vca: OfflineVcaFaderRequest) -> CprSessionEditor:
+        """Insert a new VCA Fader Track (``Type=19``) with full 64-bit ``ARCH`` relocation."""
+        req = OfflineCprWriteRequest(
+            template_bytes=self._data,
+            vca_faders=(vca,),
+            initial_view=None,
+            deselect_tracks=False,
+        )
+        self._data, _ = build_offline_cpr_bytes(req)
+        return self
+
+    def to_bytes(self) -> bytes:
+        """Return the current edited ``.cpr`` byte buffer."""
+        return self._data
+
+    def save(self, output_path: Path | str) -> Path:
+        """Atomically write the edited ``.cpr`` project to *output_path*."""
+        target = Path(output_path)
+        atomic_write_bytes(target, self._data)
+        return target
