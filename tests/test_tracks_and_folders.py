@@ -261,6 +261,10 @@ def test_archive_tracks_folders_routing_vca_palette_and_in_place_patchers() -> N
     user_folders = sess.folder_tree()
     assert [f.name for f in user_folders] == ["FLD_DRUMS", "FLD_DRUMS", ""]
     assert user_folders[0].has_group_channel is True and user_folders[1].track_indices == ()
+    assert user_folders[0].group_track_index == sess.track("FLD_DRUMS").index
+    assert user_folders[0].group_channel_index == sess.channel("FLD_DRUMS").index
+    assert user_folders[1].has_group_channel is False
+    assert user_folders[1].group_track_index is None and user_folders[1].group_channel_index is None
     all_folders = sess.folder_tree(include_system=True)
     assert all_folders[0].name == "Eingang/Ausgang" and all_folders[0].is_system is True
     assert [f.name for f in build_folder_tree(sess.tracks)] == ["FLD_DRUMS"]
@@ -319,3 +323,75 @@ def test_archive_safety_duplicate_names_bounds_and_malformed_headers() -> None:
         + b"\xff\xff\xff\xff\x12\x34\x56\x78"
     )
     assert read_archive_object_header(bad_chain, 0, tbl) is None and tbl == {}
+
+
+def test_tggf_resolves_external_group_channel_and_ignores_non_group_target() -> None:
+    """Folder tGgF ref resolves a Group track outside the folder and rejects non-group targets."""
+    ver_fields = _len_ascii("Cubase") + _len_ascii("Version 16.0.5")
+    ver_arch = _len_ascii("PAppVersion") + struct.pack(">HQ", 2, len(ver_fields)) + ver_fields
+
+    pa_hdr_len = 8 + len(_len_ascii("PArrangement")) + 2 + 8
+    mroot_hdr_len = 8 + len(_len_ascii("MRoot")) + 2 + 8
+    tl_off = pa_hdr_len + mroot_hdr_len + 26
+    tl_hdr_len = 8 + len(_len_ascii("MTrackList")) + 2 + 8
+    child0_off = tl_off + tl_hdr_len + 4 + 18
+
+    ext_grp_body = _track_body("EXT_DRUMS_BUS", _make_channel_rec("EXT_DRUMS_BUS", 2, width_types=(1, 2), bus_uid=40))
+    ext_grp_hdr_len = 8 + len(_len_ascii("MDeviceTrackEvent")) + 2
+    ext_grp_ref = child0_off + ext_grp_hdr_len
+    ext_grp = _obj_inline("MDeviceTrackEvent", ext_grp_body)
+
+    audio_off = child0_off + len(ext_grp)
+    audio_body = _track_body("RAW_AUDIO", _make_channel_rec("RAW_AUDIO", 1, width_types=(0,), bus_uid=41))
+    audio_ref = audio_off + 8 + len(_len_ascii("MAudioTrackEvent")) + 2
+    audio_trk = _obj_inline("MAudioTrackEvent", audio_body)
+
+    def _folder_with_ref(name: str, target_ref: int) -> bytes:
+        tail = struct.pack(">I", 1) + b"tGgF" + struct.pack(">HQ", 0x0012, target_ref)
+        body = struct.pack(">H", 0) + b"\x00" * 24 + _obj_ref(tl_off, _tracklist_payload(name, [])) + tail
+        return _obj_inline("MFolderTrack", body)
+
+    fld_ext = _folder_with_ref("DRUMS", ext_grp_ref)
+    fld_bad = _folder_with_ref("NON_GROUP_TARGET", audio_ref)
+    fld_zero = _folder_with_ref("NULL_REF", 0)
+    fld_dangling = _folder_with_ref("DANGLING_REF", 0xDEADBEEF)
+    top_tl = _obj_inline("MTrackList", _tracklist_payload("", [ext_grp, audio_trk, fld_ext, fld_bad, fld_zero, fld_dangling]))
+    arr_arch = _obj_inline("PArrangement", _obj_inline("MRoot", b"\x00" * 26 + top_tl))
+    raw = rebuild_rif2_container(
+        [
+            ("ROOT", _len_ascii("Version", nul=False) + _len_ascii("PAppVersion", nul=False)),
+            ("ARCH", ver_arch),
+            ("ROOT", _len_ascii("Arrangement1", nul=False) + _len_ascii("PArrangement", nul=False)),
+            ("ARCH", arr_arch),
+        ]
+    )
+
+    sess = CprSession.from_bytes(raw)
+    ext_trk = sess.track("EXT_DRUMS_BUS")
+    ext_ch = sess.channel("EXT_DRUMS_BUS")
+    tree = sess.folder_tree()
+    assert [f.name for f in tree] == ["DRUMS", "NON_GROUP_TARGET", "NULL_REF", "DANGLING_REF"]
+    assert tree[0].has_group_channel is True
+    assert tree[0].group_track_index == ext_trk.index
+    assert tree[0].group_channel_index == ext_ch.index
+    assert tree[1].has_group_channel is True and tree[1].group_track_index is None and tree[1].group_channel_index is None
+    assert tree[2].has_group_channel is False and tree[2].group_track_index is None and tree[2].group_channel_index is None
+    assert tree[3].has_group_channel is True and tree[3].group_track_index is None and tree[3].group_channel_index is None
+
+    _spans, folder_spans = scan_archive_structure(raw, sess.header)
+    by_name = {fs.name: fs for fs in folder_spans}
+    assert by_name["DRUMS"].group_track_ref == ext_grp_ref
+    assert by_name["NULL_REF"].group_track_ref is None and by_name["NULL_REF"].has_group_link is False
+    assert by_name["DANGLING_REF"].group_track_ref == 0xDEADBEEF
+
+    exported = sess.to_dict()["folders"]
+    assert exported[0]["group_track_index"] == ext_trk.index
+    assert exported[0]["group_channel_index"] == ext_ch.index
+
+    # Fallback build_folder_tree matches same-name direct child Group tracks with exact distinct indices
+    fb_sess = CprSession.from_bytes(_build_archive_cpr())
+    fallback = build_folder_tree(fb_sess.tracks)
+    assert len(fallback) == 1
+    assert fallback[0].group_track_index == fb_sess.track("FLD_DRUMS").index
+    assert fallback[0].group_channel_index == fb_sess.channel("FLD_DRUMS").index
+    assert fallback[0].group_track_index != fallback[0].group_channel_index

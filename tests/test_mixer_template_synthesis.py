@@ -80,7 +80,11 @@ def test_zero_donor_group_fx_vca_and_tggf_folder_link_round_trip() -> None:
     kik_node = next(n for n in tree if n.name == "KIK")
     fx_node = next(n for n in tree if n.name == "FXRV")
     assert kik_node.has_group_channel is True
+    assert kik_node.group_track_index == sess.track("KIK").index
+    assert kik_node.group_channel_index == sess.channel("KIK").index
     assert fx_node.has_group_channel is False
+    assert fx_node.group_track_index is None
+    assert fx_node.group_channel_index is None
 
     ch_by_name = {c.name: c for c in sess.channels}
     assert ch_by_name["KIK"].channel_type == "group"
@@ -113,6 +117,51 @@ def test_zero_donor_group_fx_vca_and_tggf_folder_link_round_trip() -> None:
         "Group 3": "KIK-VCA",
     }
     assert [v.name for v in sess.vcas_for_track(sess.track("KIK"))] == ["KIK-VCA"]
+
+
+def test_tggf_folder_link_resolves_differently_named_group_channel() -> None:
+    """tGgF folder-to-group links expose exact group_track_index and group_channel_index even when names differ."""
+    b = CprSessionBuilder(sample_rate=48000.0, bit_depth=24, bpm=120.0)
+    drums_fld = b.add_folder("DRUMS")
+    b.add_group_channel("DRUMS_BUS", channels=2, folder=drums_fld, link_to_folder=True, output_bus="Stereo Out")
+    kick_fld = b.add_folder("KICK", parent=drums_fld)
+    b.add_group_channel("KICK_SUB", channels=2, folder=kick_fld, link_to_folder=True, output_bus="DRUMS_BUS")
+    b.add_audio_track("Kick_In", channels=1, folder=kick_fld, output_bus="KICK_SUB")
+    b.add_folder("PLAIN_FOLDER")
+
+    raw = b.build_bytes()
+    assert verify_cpr_container(raw, allow_legacy=False).ok
+    sess = CprSession.from_bytes(raw)
+    tree = sess.folder_tree()
+    assert [f.name for f in tree] == ["DRUMS", "PLAIN_FOLDER"]
+
+    drums_node = tree[0]
+    drums_trk = sess.track("DRUMS_BUS")
+    drums_ch = sess.channel("DRUMS_BUS")
+    assert drums_node.has_group_channel is True
+    assert drums_node.group_track_index == drums_trk.index
+    assert drums_node.group_channel_index == drums_ch.index
+
+    assert len(drums_node.children) == 1
+    kick_node = drums_node.children[0]
+    kick_trk = sess.track("KICK_SUB")
+    kick_ch = sess.channel("KICK_SUB")
+    assert kick_node.has_group_channel is True
+    assert kick_node.group_track_index == kick_trk.index
+    assert kick_node.group_channel_index == kick_ch.index
+
+    plain_node = tree[1]
+    assert plain_node.has_group_channel is False
+    assert plain_node.group_track_index is None
+    assert plain_node.group_channel_index is None
+
+    arr_sec = find_arch_section(sess.header, "Arrangement1")
+    assert arr_sec is not None
+    _t_spans, f_spans = scan_arrangement_structure(raw[arr_sec.payload_offset : arr_sec.end_offset])
+    f_by_name = {fs.name: fs for fs in f_spans}
+    assert f_by_name["DRUMS"].group_track_ref == drums_trk.offset - arr_sec.payload_offset - 8
+    assert f_by_name["KICK"].group_track_ref == kick_trk.offset - arr_sec.payload_offset - 8
+    assert f_by_name["PLAIN_FOLDER"].group_track_ref is None
 
 
 def test_forward_output_bus_and_send_routing_across_arbitrary_order() -> None:

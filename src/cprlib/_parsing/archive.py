@@ -34,7 +34,11 @@ _FRAMED_COLORSET_MARKER: bytes = b"\xff\xff\xff\xff\x00\x00\x00\x0aUColorSet\x00
 
 @dataclass(frozen=True)
 class ArchiveFolderSpan:
-    """Low-level folder node recorded while walking ``Arrangement1``'s ``MTrackList`` tree."""
+    """Low-level folder node recorded while walking ``Arrangement1``'s ``MTrackList`` tree.
+
+    ``abs_*_offset`` fields are file-absolute byte offsets; ``group_track_ref`` (when present)
+    is an ``Arrangement1``-relative object reference (``payload_offset - 8``).
+    """
 
     name: str
     folder_path: tuple[str, ...]
@@ -45,6 +49,7 @@ class ArchiveFolderSpan:
     abs_list_payload_offset: int
     abs_list_end_offset: int
     selected: bool
+    group_track_ref: int | None = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +73,7 @@ class _ParsedPropertyBag:
     braf_value_abs_offset: int | None = None
     is_system_folder: bool = False
     has_group_link: bool = False
+    group_track_ref: int | None = None
 
 
 def _parse_color_palette_at(data: bytes, marker_pos: int, end: int) -> tuple[CprColorEntry, ...]:
@@ -132,6 +138,7 @@ def _parse_property_bag(
     braf_abs: int | None = None
     is_sys = False
     has_grp = False
+    grp_ref: int | None = None
     for _ in range(prop_count):
         if cur + 6 > end:
             break
@@ -147,7 +154,10 @@ def _parse_property_bag(
             elif tag == b"FveD" and ptype == REC_TYPE_INT64:
                 is_sys = True
             elif tag == b"tGgF" and ptype == 0x0012:
-                has_grp = True
+                raw_ref = int(struct.unpack_from(">Q", buf, val_pos)[0])
+                if raw_ref > 0:
+                    has_grp = True
+                    grp_ref = raw_ref
             cur = val_pos + 8
         elif ptype == REC_TYPE_STRING:
             try:
@@ -163,7 +173,7 @@ def _parse_property_bag(
             cur = obj_hdr.end_offset
         else:
             break
-    return _ParsedPropertyBag(color_idx, braf_abs, is_sys, has_grp)
+    return _ParsedPropertyBag(color_idx, braf_abs, is_sys, has_grp, grp_ref)
 
 
 def _parse_track_node_meta(
@@ -263,6 +273,7 @@ def _walk_tracklist(
                 abs_list_payload_offset=ctx.base_abs + hdr.payload_offset,
                 abs_list_end_offset=ctx.base_abs + hdr.end_offset,
                 selected=bool(struct.unpack_from(">H", ctx.buf, folder_hdr.payload_offset)[0]),
+                group_track_ref=bag.group_track_ref,
             )
         )
     else:
@@ -339,6 +350,8 @@ def scan_archive_track_spans(data: bytes, header: CprHeaderInfo) -> tuple[Archiv
 def build_archive_folder_tree(
     folder_spans: tuple[ArchiveFolderSpan, ...],
     tracks: tuple[CprTrack, ...],
+    *,
+    arr_base_offset: int = 0,
 ) -> tuple[CprFolderNode, ...]:
     """Assemble nested :class:`CprFolderNode` trees by exact byte-span containment (handles duplicate names)."""
     parent_idx: list[int | None] = [None] * len(folder_spans)
@@ -357,7 +370,10 @@ def build_archive_folder_tree(
         children_map.setdefault(parent, []).append(idx)
 
     direct_tracks: dict[int, list[CprTrack]] = {i: [] for i in range(len(folder_spans))}
+    track_by_ref: dict[int, CprTrack] = {}
     for trk in tracks:
+        if trk.offset > arr_base_offset + 8:
+            track_by_ref[trk.offset - arr_base_offset - 8] = trk
         owner: int | None = None
         for idx, fs in enumerate(folder_spans):
             if fs.abs_list_payload_offset <= trk.offset < fs.abs_list_end_offset:
@@ -368,7 +384,14 @@ def build_archive_folder_tree(
     def _build(idx: int) -> CprFolderNode:
         fs = folder_spans[idx]
         direct = direct_tracks[idx]
-        has_group = fs.has_group_link or any(t.track_type == "group" and t.name == fs.name for t in direct)
+        linked: CprTrack | None = None
+        if fs.group_track_ref is not None and fs.group_track_ref > 0:
+            cand = track_by_ref.get(fs.group_track_ref)
+            if cand is not None and cand.track_type == "group":
+                linked = cand
+        if linked is None:
+            linked = next((t for t in direct if t.track_type == "group" and t.name == fs.name), None)
+        has_group = fs.has_group_link or (linked is not None)
         return CprFolderNode(
             name=fs.name,
             folder_path=fs.folder_path,
@@ -376,6 +399,8 @@ def build_archive_folder_tree(
             has_group_channel=has_group,
             track_indices=tuple(t.index for t in direct),
             children=tuple(_build(c) for c in children_map.get(idx, ())),
+            group_track_index=linked.index if linked is not None else None,
+            group_channel_index=linked.channel_index if linked is not None else None,
         )
 
     return tuple(_build(r) for r in children_map.get(None, ()))
@@ -476,4 +501,6 @@ def extract_archive_tracks(
             )
         )
     track_tuple = tuple(tracks)
-    return track_tuple, build_archive_folder_tree(folder_spans, track_tuple)
+    arr_sec = find_arch_section(header, "Arrangement1")
+    arr_base = arr_sec.payload_offset if arr_sec is not None else 0
+    return track_tuple, build_archive_folder_tree(folder_spans, track_tuple, arr_base_offset=arr_base)

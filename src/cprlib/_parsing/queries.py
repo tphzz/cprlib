@@ -82,15 +82,17 @@ def build_folder_tree(tracks: Sequence[CprTrack], *, include_system: bool = Fals
     def _build(path: tuple[str, ...]) -> CprFolderNode:
         direct = by_path.get(path, [])
         name = path[-1]
-        has_group = any(t.track_type == "group" and t.name == name for t in direct)
+        linked = next((t for t in direct if t.track_type == "group" and t.name == name), None)
         children = [p for p in order if len(p) == len(path) + 1 and p[:-1] == path]
         return CprFolderNode(
             name=name,
             folder_path=path,
             is_system=path[0] in SYSTEM_FOLDER_NAMES,
-            has_group_channel=has_group,
+            has_group_channel=linked is not None,
             track_indices=tuple(t.index for t in direct),
             children=tuple(_build(cp) for cp in children),
+            group_track_index=linked.index if linked is not None else None,
+            group_channel_index=linked.channel_index if linked is not None else None,
         )
 
     return tuple(_build(p) for p in order if len(p) == 1)

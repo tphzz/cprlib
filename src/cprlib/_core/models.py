@@ -318,7 +318,12 @@ class CprColorEntry:
 
 @dataclass(frozen=True)
 class CprFolderNode:
-    """Hierarchical folder node built from ``MFolderTrack`` / ``MTrackList`` nesting."""
+    """Hierarchical folder node built from ``MFolderTrack`` / ``MTrackList`` nesting.
+
+    ``group_track_index`` and ``group_channel_index`` identify the resolved Group Channel
+    track/channel when present (via ``tGgF`` link or same-name direct child fallback) and
+    may be ``None`` even when ``has_group_channel`` is ``True`` if a link target is unresolved.
+    """
 
     name: str
     folder_path: tuple[str, ...]
@@ -326,6 +331,8 @@ class CprFolderNode:
     has_group_channel: bool = False
     track_indices: tuple[int, ...] = ()
     children: tuple[CprFolderNode, ...] = ()
+    group_track_index: int | None = None
+    group_channel_index: int | None = None
 
 
 @dataclass(frozen=True)
