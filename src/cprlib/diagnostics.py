@@ -245,9 +245,14 @@ def _diff_track_pair(before: Any, after: Any) -> dict[str, tuple[Any, Any]]:
         "color_index",
         "color_name",
         "selected",
+        "height_px",
+        "height_rows",
         "events",
         "midi_parts",
         "automation_lanes",
+        "automation_expanded",
+        "automation_read",
+        "automation_write",
     ):
         vb, va = getattr(before, attr), getattr(after, attr)
         if not _values_equal(vb, va):
@@ -350,6 +355,7 @@ def _diff_window_view(before: ParsedCprSession, after: ParsedCprSession) -> dict
         "vertical_scroll",
         "zoom_left",
         "zoom_right",
+        "zoom_factor",
         "maximized",
     ):
         vb, va = getattr(before.window_view, attr), getattr(after.window_view, attr)

@@ -7,11 +7,13 @@ Supported Cubase/Nuendo 12+ ``ARCH`` object layouts:
 - ``MMidiTrackEvent`` v4 / ``MMidiPartEvent`` v2 / ``MMidiPart`` v2 (compact ``0x90``/``0xB0`` and ``0x00``
   classref ``MMidiNote`` events),
 - ``MAutomationNode`` v1 / ``MAutomationTrackEvent`` v1 / ``MAutoListNode`` / ``MParamEvent`` v3
-  (Volume parameter ``0x04010000``, Read flag ``0x0004``).
+  + optional ``MParamEventCurveRationalBezier``, with Read/Write/device path from ``MAutomationTrack`` v2
+  and lane visibility/discrete/bipolar flags.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 import struct
 
@@ -23,9 +25,17 @@ from .._core.archive_codec import (
     read_arch_obj_or_ref,
     read_archive_object_header,
 )
+from .._core.automation import (
+    AUTO_FLAG_BIPOLAR,
+    AUTO_FLAG_DISCRETE,
+    AUTO_FLAG_VISIBLE,
+    classify_automation_lane,
+)
 from .._core.models import (
     CprAutomationLane,
     CprAutomationPoint,
+    CprChannel,
+    CprCurveBezier,
     CprHeaderInfo,
     CprMarker,
     CprMidiCC,
@@ -35,7 +45,7 @@ from .._core.models import (
     CprTimeline,
     CprTimeSignatureEvent,
 )
-from .._core.units import ticks_to_seconds
+from .._core.units import height_px_to_track_rows, ticks_to_seconds
 from .archive import ArchiveTrackSpan
 from .container import find_arch_section
 
@@ -43,11 +53,8 @@ _MAX_TIMELINE_EVENTS: int = 100_000
 _MAX_MIDI_EVENTS: int = 500_000
 _MAX_AUTOMATION_POINTS: int = 500_000
 _EVENT_MUTE_FLAG: int = 0x0002
-_AUTO_READ_FLAG: int = 0x0004
 
-_KNOWN_PARAM_NAMES: dict[int, str] = {
-    0x04010000: "Volume",
-}
+_AutoTrackInfo = tuple[bool, bool, str]
 
 _MidiPartCache = dict[int, tuple[str, tuple[CprMidiNote, ...], tuple[CprMidiCC, ...]]]
 
@@ -463,11 +470,75 @@ def _walk_midi_track_parts(
     return tuple(parts)
 
 
+def _decode_automation_track_obj(arch_buf: bytes, at_oh: ArchiveObjectHeader) -> _AutoTrackInfo:
+    if at_oh.payload_size < 14:
+        return (False, False, "")
+    read_u16, write_u16, target_type = struct.unpack_from(">HHH", arch_buf, at_oh.payload_offset)
+    device_path = ""
+    if target_type == 7 and at_oh.payload_offset + 10 <= at_oh.end_offset:
+        slen = int(struct.unpack_from(">I", arch_buf, at_oh.payload_offset + 6)[0])
+        if 1 <= slen <= at_oh.end_offset - (at_oh.payload_offset + 10):
+            raw = arch_buf[at_oh.payload_offset + 10 : at_oh.payload_offset + 10 + slen].rstrip(b"\x00")
+            device_path = raw.decode("ascii", errors="replace")
+    return (bool(read_u16), bool(write_u16), device_path)
+
+
+def _parse_param_event_bezier(
+    arch_buf: bytes,
+    pt_oh: ArchiveObjectHeader,
+    class_table: dict[int, tuple[str, int]],
+) -> CprCurveBezier | None:
+    if pt_oh.payload_offset + 18 >= pt_oh.end_offset:
+        return None
+    has_curve = struct.unpack_from(">H", arch_buf, pt_oh.payload_offset + 16)[0]
+    if has_curve != 1:
+        return None
+    bez_oh = read_archive_object_header(arch_buf, pt_oh.payload_offset + 18, class_table, limit=pt_oh.end_offset)
+    if bez_oh is None or bez_oh.class_name != "MParamEventCurveRationalBezier" or bez_oh.payload_size < 12:
+        return None
+    cx, cy, wt = struct.unpack_from(">fff", arch_buf, bez_oh.payload_offset)
+    if math.isfinite(cx) and math.isfinite(cy) and math.isfinite(wt) and wt > 0.0:
+        wt_rounded = round(float(wt), 6)
+        eff_wt = wt_rounded if wt_rounded > 0.0 else float(wt)
+        return CprCurveBezier(round(float(cx), 6), round(float(cy), 6), eff_wt)
+    return None
+
+
+def _parse_lane_tail(
+    arch_buf: bytes,
+    tail_start: int,
+    tail_end: int,
+    class_table: dict[int, tuple[str, int]],
+    auto_track_cache: dict[int, _AutoTrackInfo],
+) -> tuple[bool, bool, str, int, int, int]:
+    if tail_end - tail_start < 8:
+        return (False, False, "", 0, 0, 0)
+    param_id, flags = struct.unpack_from(">II", arch_buf, tail_end - 8)
+    read_en, write_en, device_path, height_px = False, False, "", 0
+    if tail_start + 12 <= tail_end - 8:
+        at_pos = tail_start + 4
+        at_oh = read_archive_object_header(arch_buf, at_pos, class_table, limit=tail_end - 8)
+        if at_oh is not None and at_oh.class_name == "MAutomationTrack":
+            info = _decode_automation_track_obj(arch_buf, at_oh)
+            auto_track_cache[at_oh.payload_offset - 8] = info
+            read_en, write_en, device_path = info
+            after_at = at_oh.end_offset
+        else:
+            ref = struct.unpack_from(">Q", arch_buf, at_pos)[0]
+            read_en, write_en, device_path = auto_track_cache.get(ref, (False, False, ""))
+            after_at = at_pos + 8
+        if after_at + 4 <= tail_end - 8:
+            height_px = int(struct.unpack_from(">I", arch_buf, after_at)[0])
+    return (read_en, write_en, device_path, height_px, int(param_id), int(flags))
+
+
 def _parse_automation_lane(
     arch_buf: bytes,
     oh: ArchiveObjectHeader,
     track_name: str,
     class_table: dict[int, tuple[str, int]],
+    auto_track_cache: dict[int, _AutoTrackInfo],
+    insert_bypass_tags: Mapping[int, int] | None,
 ) -> CprAutomationLane | None:
     if oh.payload_offset + 26 > oh.end_offset:
         return None
@@ -492,29 +563,42 @@ def _parse_automation_lane(
         if pt_oh.class_name == "MParamEvent" and pt_oh.payload_offset + 12 <= pt_oh.end_offset:
             pos_ticks, val = struct.unpack_from(">df", arch_buf, pt_oh.payload_offset)
             if math.isfinite(pos_ticks) and math.isfinite(val):
-                points.append(CprAutomationPoint(position_ticks=round(pos_ticks, 6), value=float(val)))
+                bezier = _parse_param_event_bezier(arch_buf, pt_oh, class_table)
+                points.append(CprAutomationPoint(position_ticks=round(pos_ticks, 6), value=float(val), bezier=bezier))
         cur = pt_oh.end_offset
-    param_id, rw_flags = (
-        struct.unpack_from(">II", arch_buf, oh.end_offset - 8) if oh.end_offset - al.end_offset >= 8 else (0, 0)
+    read_en, write_en, device_path, height_px, param_id, flags = _parse_lane_tail(
+        arch_buf, al.end_offset, oh.end_offset, class_table, auto_track_cache
     )
-    param_name = _KNOWN_PARAM_NAMES.get(int(param_id), f"param_0x{int(param_id):08x}")
+    target, param_name = classify_automation_lane(device_path, param_id, insert_bypass_tags=insert_bypass_tags)
     return CprAutomationLane(
         track_name=track_name,
-        param_id=int(param_id),
+        param_id=param_id,
         param_name=param_name,
-        read_enabled=bool(rw_flags & _AUTO_READ_FLAG),
+        read_enabled=read_en,
         points=tuple(points),
+        write_enabled=write_en,
+        device_path=device_path,
+        target=target,
+        visible=bool(flags & AUTO_FLAG_VISIBLE),
+        discrete=bool(flags & AUTO_FLAG_DISCRETE),
+        bipolar=bool(flags & AUTO_FLAG_BIPOLAR),
+        height_px=height_px,
+        height_rows=height_px_to_track_rows(height_px),
+        flags=flags,
     )
 
 
-def _walk_track_automation_lanes(
+def _walk_track_automation_node(
     arch_buf: bytes,
     rel_start: int,
     rel_end: int,
     track_name: str,
     class_table: dict[int, tuple[str, int]],
-) -> tuple[CprAutomationLane, ...]:
+    insert_bypass_tags: Mapping[int, int] | None,
+) -> tuple[tuple[CprAutomationLane, ...], bool, bool, bool]:
     lanes: list[CprAutomationLane] = []
+    auto_track_cache: dict[int, _AutoTrackInfo] = {}
+    expanded, root_read, root_write = False, False, False
     for noh in _iter_class_instances(arch_buf, class_table, "MAutomationNode", rel_start, rel_end):
         sr = _read_bom_str(arch_buf, noh.payload_offset, noh.end_offset)
         if sr is None or sr[1] + 4 > noh.end_offset:
@@ -531,29 +615,56 @@ def _walk_track_automation_lanes(
             if lane_oh is None:
                 break
             if lane_oh.class_name == "MAutomationTrackEvent":
-                lane = _parse_automation_lane(arch_buf, lane_oh, track_name, class_table)
+                lane = _parse_automation_lane(
+                    arch_buf, lane_oh, track_name, class_table, auto_track_cache, insert_bypass_tags
+                )
                 if lane is not None:
                     lanes.append(lane)
             cur = lane_oh.end_offset
-    return tuple(lanes)
+        at_tail = read_archive_object_header(arch_buf, cur, class_table, limit=noh.end_offset)
+        if at_tail is not None and at_tail.class_name == "MAutomationTrack":
+            rr, rw, _ = _decode_automation_track_obj(arch_buf, at_tail)
+            auto_track_cache[at_tail.payload_offset - 8] = (rr, rw, "")
+            root_read, root_write = root_read or rr, root_write or rw
+            if at_tail.end_offset + 2 <= noh.end_offset:
+                expanded = expanded or bool(struct.unpack_from(">H", arch_buf, at_tail.end_offset)[0])
+        elif cur + 10 <= noh.end_offset:
+            root_ref, exp_u16 = struct.unpack_from(">QH", arch_buf, cur)
+            rr, rw, _ = auto_track_cache.get(root_ref, (False, False, ""))
+            root_read, root_write = root_read or rr, root_write or rw
+            expanded = expanded or bool(exp_u16)
+    return tuple(lanes), expanded, root_read, root_write
 
 
-def extract_archive_midi_and_automation(
+def _bypass_tags_for_channel(ch: CprChannel | None) -> dict[int, int] | None:
+    if ch is None or not ch.inserts:
+        return None
+    tags = {ins.slot_index: ins.bypass_tag for ins in ch.inserts if ins.bypass_tag is not None}
+    return tags or None
+
+
+def extract_archive_midi_and_automation_with_states(
     data: bytes,
     header: CprHeaderInfo,
     track_spans: tuple[ArchiveTrackSpan, ...],
     *,
     class_table: dict[int, tuple[str, int]] | None = None,
-) -> tuple[dict[int, tuple[CprMidiPart, ...]], dict[int, tuple[CprAutomationLane, ...]]]:
-    """Extract per-track MIDI parts and automation lanes from ``Arrangement1``."""
+    channels_by_track: Mapping[int, CprChannel] | None = None,
+) -> tuple[
+    dict[int, tuple[CprMidiPart, ...]],
+    dict[int, tuple[CprAutomationLane, ...]],
+    dict[int, tuple[bool, bool, bool]],
+]:
+    """Extract per-track MIDI parts, automation lanes, and ``(expanded, root_read, root_write)`` in one pass."""
     arr = find_arch_section(header, "Arrangement1")
     if arr is None:
-        return {}, {}
+        return {}, {}, {}
     arch_buf = data[arr.payload_offset : arr.end_offset]
     ct = dict(class_table) if class_table is not None else build_archive_class_table(arch_buf)
     part_cache: _MidiPartCache = {}
     midi_by_track: dict[int, tuple[CprMidiPart, ...]] = {}
     auto_by_track: dict[int, tuple[CprAutomationLane, ...]] = {}
+    states: dict[int, tuple[bool, bool, bool]] = {}
     for idx, sp in enumerate(track_spans):
         rel_start = sp.abs_payload_offset - arr.payload_offset
         rel_end = sp.abs_end_offset - arr.payload_offset
@@ -563,7 +674,41 @@ def extract_archive_midi_and_automation(
             parts = _walk_midi_track_parts(arch_buf, rel_start, rel_end, ct, part_cache)
             if parts:
                 midi_by_track[idx] = parts
-        lanes = _walk_track_automation_lanes(arch_buf, rel_start, rel_end, sp.name, ct)
+        ch = channels_by_track.get(idx) if channels_by_track is not None else None
+        lanes, expanded, root_read, root_write = _walk_track_automation_node(
+            arch_buf, rel_start, rel_end, sp.name, ct, _bypass_tags_for_channel(ch)
+        )
         if lanes:
             auto_by_track[idx] = lanes
+        if expanded or root_read or root_write:
+            states[idx] = (expanded, root_read, root_write)
+    return midi_by_track, auto_by_track, states
+
+
+def extract_archive_midi_and_automation(
+    data: bytes,
+    header: CprHeaderInfo,
+    track_spans: tuple[ArchiveTrackSpan, ...],
+    *,
+    class_table: dict[int, tuple[str, int]] | None = None,
+    channels_by_track: Mapping[int, CprChannel] | None = None,
+) -> tuple[dict[int, tuple[CprMidiPart, ...]], dict[int, tuple[CprAutomationLane, ...]]]:
+    """Extract per-track MIDI parts and automation lanes from ``Arrangement1``."""
+    midi_by_track, auto_by_track, _ = extract_archive_midi_and_automation_with_states(
+        data, header, track_spans, class_table=class_table, channels_by_track=channels_by_track
+    )
     return midi_by_track, auto_by_track
+
+
+def extract_archive_track_automation_states(
+    data: bytes,
+    header: CprHeaderInfo,
+    track_spans: tuple[ArchiveTrackSpan, ...],
+    *,
+    class_table: dict[int, tuple[str, int]] | None = None,
+) -> dict[int, tuple[bool, bool, bool]]:
+    """Extract per-track ``(automation_expanded, root_read, root_write)`` states from ``Arrangement1``."""
+    _, _, states = extract_archive_midi_and_automation_with_states(
+        data, header, track_spans, class_table=class_table
+    )
+    return states

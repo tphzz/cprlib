@@ -8,12 +8,15 @@ from pathlib import Path
 from typing import Literal
 
 from .._core.models import (
+    CprAutomationLane,
+    CprAutomationTarget,
     CprChannel,
     CprFolderNode,
     CprPoolClip,
     CprRelinkEntry,
     CprRelinkReport,
     CprTrack,
+    CprValidationError,
 )
 from .archive import SYSTEM_FOLDER_NAMES
 
@@ -103,6 +106,31 @@ def vcas_for_track(track: CprTrack, tracks: Sequence[CprTrack]) -> tuple[CprTrac
     if not track.vca_group:
         return ()
     return tuple(t for t in tracks if t.track_type == "vca" and t.vca_controls_group == track.vca_group)
+
+
+def find_automation_lane(track: CprTrack, target: CprAutomationTarget) -> CprAutomationLane | None:
+    """Find the automation lane on *track* matching *target* (canonical equality + raw/bypass fallback)."""
+    if not isinstance(target, CprAutomationTarget):
+        raise CprValidationError(f"target must be a CprAutomationTarget, got {type(target).__name__}")
+    for lane in track.automation_lanes:
+        if lane.target == target:
+            return lane
+    if target.kind == "raw":
+        want_dp = target.device_path or ""
+        for lane in track.automation_lanes:
+            if lane.device_path == want_dp and lane.param_id == target.param_id:
+                return lane
+    if target.kind == "insert_param" and target.param_tag is not None:
+        want_pid = target.param_tag << 16
+        for lane in track.automation_lanes:
+            if (
+                lane.target is not None
+                and lane.target.kind == "insert_bypass"
+                and lane.target.slot_index == target.slot_index
+                and lane.param_id == want_pid
+            ):
+                return lane
+    return None
 
 
 def _build_channel_uid_map(channels: Sequence[CprChannel]) -> dict[int, CprChannel]:

@@ -144,9 +144,12 @@ def _make_auto_track_with_audio(
     for param_id, read_on, pts in lanes:
         pt_bytes = b"".join(_obj_inline("MParamEvent", struct.pack(">df", t, v) + b"\x00" * 6, ver=3) for t, v in pts)
         al = _obj_inline("MAutoListNode", struct.pack(">IIQQI", 0, 0, 0, 0, len(pts)) + pt_bytes, ver=0)
-        rw = 0x0004 if read_on else 0x0000
+        at = _obj_inline("MAutomationTrack", struct.pack(">HHHQ", 1 if read_on else 0, 0, 2, 0), ver=2)
+        flags = 0x0004 if read_on else 0x0000
         lane_objs += _obj_inline(
-            "MAutomationTrackEvent", b"\x00" * 26 + al + b"\x00" * 12 + struct.pack(">II", param_id, rw), ver=1
+            "MAutomationTrackEvent",
+            b"\x00" * 26 + al + struct.pack(">I", 0) + at + struct.pack(">III", 90 if read_on else 0, param_id, flags),
+            ver=1,
         )
     auto_node = _obj_inline(
         "MAutomationNode",

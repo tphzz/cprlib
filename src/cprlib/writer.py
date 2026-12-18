@@ -12,7 +12,31 @@ import struct
 import tempfile
 from typing import Any, Literal
 
-from ._core.archive_codec import build_archive_class_table, read_archive_object_header
+from ._core.archive_codec import (
+    ArchiveObjectHeader,
+    build_archive_class_table,
+    iter_archive_class_instances,
+    read_arch_bom_str,
+    read_arch_obj_or_ref,
+    read_archive_object_header,
+)
+from ._core.automation import (
+    AUTO_FLAG_BIPOLAR,
+    AUTO_FLAG_DISCRETE,
+    AUTO_FLAG_VISIBLE,
+    AUTO_PARAM_MUTE,
+    AUTO_PARAM_PAN_LR,
+    AUTO_PARAM_PRE_GAIN,
+    AUTO_PARAM_PRE_LOW_CUT_ON,
+    AUTO_PARAM_SEND_LEVEL,
+    AUTO_PARAM_SEND_ON,
+    AUTO_PARAM_VOLUME,
+    CprAutomationLaneSpec,
+    DEFAULT_AUTOMATION_LANE_HEIGHT_PX,
+    STOCK_VST3_BYPASS_TAGS,
+    default_lane_flags_for_target,
+    format_slot_subpath,
+)
 from ._core.codec import REC_SUBTYPE_OBJECT, REC_SUBTYPE_RECORD_ARRAY
 from ._core.io import atomic_write_bytes, read_bytes_file
 from ._core.models import (
@@ -24,7 +48,7 @@ from ._core.models import (
     CprVolumeCurveBezier,
     CprVolumeCurvePoint,
 )
-from ._core.units import db_to_linear_gain, seconds_to_ticks
+from ._core.units import CPR_TRACK_HEIGHT_DEFAULT_PX, db_to_linear_gain, seconds_to_ticks
 from ._parsing.archive import (
     SYSTEM_FOLDER_NAMES,
     ArchiveFolderSpan,
@@ -34,9 +58,14 @@ from ._parsing.container import find_arch_section, parse_cpr_container, verify_c
 from ._parsing.mixer import iter_channel_record_blocks
 from ._parsing.parser import ParsedCprSession
 from ._parsing.records import find_child
+from ._patching.automation import (
+    demote_later_inline_auto_classes_with_edits,
+    patch_automation,
+    patch_automation_state,
+)
 from ._patching.document import replace_section_payload
 from ._patching.mixer import patch_devices_channel_links
-from ._patching.settings import patch_session_settings
+from ._patching.settings import patch_session_settings, sync_project_paths_if_present
 from ._patching.tracks import deselect_all_tracks
 from ._patching.window_view import set_window_view
 from ._writing.archive import (
@@ -46,6 +75,7 @@ from ._writing.archive import (
     locate_track_id_map,
     splice_arrangement_bytes,
 )
+from ._writing.automation import ResolvedAutomationLane
 from ._writing.blueprints import (
     ArchClassContext,
     AudioClipBlueprint,
@@ -54,6 +84,8 @@ from ._writing.blueprints import (
     build_audio_track_event,
     build_device_track_event,
     build_folder_track_event,
+    build_minimal_project_layouts_section,
+    build_minimal_window_layouts_section,
     folder_children_start_offset,
     resolve_class_context_before,
 )
@@ -112,6 +144,7 @@ class OfflineInsertSpec:
     output_arrangements: tuple[tuple[int, ...], ...] = ()
     audio_component: bytes = b""
     edit_controller: bytes = b""
+    bypass_tag: int | None = None
 
 
 @dataclass(frozen=True)
@@ -150,6 +183,7 @@ class OfflineFolderRequest:
     color_index: int | None = None
     expanded: bool = True
     order: int | None = None
+    height_px: int = CPR_TRACK_HEIGHT_DEFAULT_PX
 
 
 @dataclass(frozen=True)
@@ -171,7 +205,10 @@ class OfflineGroupChannelRequest:
     vca_group: str | None = None
     inserts: tuple[OfflineInsertSpec, ...] = ()
     sends: tuple[OfflineSendSpec, ...] = ()
+    automation_lanes: tuple[CprAutomationLaneSpec, ...] = ()
+    automation_expanded: bool = False
     order: int | None = None
+    height_px: int = CPR_TRACK_HEIGHT_DEFAULT_PX
 
 
 @dataclass(frozen=True)
@@ -192,7 +229,10 @@ class OfflineFxChannelRequest:
     vca_group: str | None = None
     inserts: tuple[OfflineInsertSpec, ...] = ()
     sends: tuple[OfflineSendSpec, ...] = ()
+    automation_lanes: tuple[CprAutomationLaneSpec, ...] = ()
+    automation_expanded: bool = False
     order: int | None = None
+    height_px: int = CPR_TRACK_HEIGHT_DEFAULT_PX
 
 
 @dataclass(frozen=True)
@@ -206,7 +246,10 @@ class OfflineVcaFaderRequest:
     muted: bool = False
     color_index: int | None = None
     vca_group: str | None = None
+    automation_lanes: tuple[CprAutomationLaneSpec, ...] = ()
+    automation_expanded: bool = False
     order: int | None = None
+    height_px: int = CPR_TRACK_HEIGHT_DEFAULT_PX
 
 
 @dataclass(frozen=True)
@@ -227,6 +270,8 @@ class OfflineMasterChannelSpec:
     phase_invert: bool = False
     muted: bool = False
     inserts: tuple[OfflineInsertSpec, ...] = ()
+    automation_lanes: tuple[CprAutomationLaneSpec, ...] = ()
+    automation_expanded: bool = False
 
 
 @dataclass(frozen=True)
@@ -249,7 +294,10 @@ class OfflineAudioTrackRequest:
     inserts: tuple[OfflineInsertSpec, ...] = ()
     sends: tuple[OfflineSendSpec, ...] = ()
     events: tuple[OfflineAudioEventSpec, ...] = ()
+    automation_lanes: tuple[CprAutomationLaneSpec, ...] = ()
+    automation_expanded: bool = False
     order: int | None = None
+    height_px: int = CPR_TRACK_HEIGHT_DEFAULT_PX
 
 
 @dataclass(frozen=True)
@@ -280,6 +328,9 @@ class OfflineCprWriteRequest:
     tracks: tuple[OfflineAudioTrackRequest, ...] = ()
     initial_view: Literal["project", "mixer"] | None = "project"
     deselect_tracks: bool = True
+    zoom_left: float | None = None
+    zoom_right: float | None = None
+    zoom_factor: float | None = None
 
 
 @dataclass(frozen=True)
@@ -568,7 +619,10 @@ def _resolve_container_insertion(arr: bytes, folder_selector: str | None) -> tup
 def _check_finite_real(val: object, label: str, *, allow_neg: bool = False, strictly_pos: bool = False) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise CprValidationError(f"{label} must be a real number, got {val!r}")
-    fval = float(val)
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise CprValidationError(f"{label} overflows float64: {val!r}") from exc
     if not math.isfinite(fval):
         raise CprValidationError(f"{label} must be finite, got {val!r}")
     if strictly_pos and fval <= 0.0:
@@ -754,6 +808,7 @@ def _resolve_insert_blueprints(
         inst_idx = counts.get(uid_key, 0)
         if uid_key:
             counts[uid_key] = inst_idx + 1
+        eff_bypass = sp.bypass_tag if sp.bypass_tag is not None else STOCK_VST3_BYPASS_TAGS.get(uid_key)
         out.append(
             InsertBlueprint(
                 slot_index=idx,
@@ -767,9 +822,122 @@ def _resolve_insert_blueprints(
                 audio_component=sp.audio_component,
                 edit_controller=sp.edit_controller,
                 instance_index=inst_idx,
+                bypass_tag=eff_bypass,
             )
         )
     return tuple(out)
+
+
+def _resolve_offline_target_wire(
+    spec: CprAutomationLaneSpec,
+    track_name: str,
+    *,
+    is_vca: bool,
+    inserts: Sequence[InsertBlueprint],
+) -> tuple[str, int]:
+    t = spec.target
+    if is_vca and t.kind not in ("volume", "mute", "raw"):
+        raise CprValidationError(f"Target kind {t.kind!r} is not supported on VCA track {track_name!r}")
+    if t.kind == "volume":
+        return "", AUTO_PARAM_VOLUME
+    if t.kind == "mute":
+        return "", AUTO_PARAM_MUTE
+    if t.kind == "pan":
+        return "Panner", AUTO_PARAM_PAN_LR
+    if t.kind == "pre_gain":
+        return "InputFilter", AUTO_PARAM_PRE_GAIN
+    if t.kind == "pre_low_cut_on":
+        return "InputFilter", AUTO_PARAM_PRE_LOW_CUT_ON
+    if t.kind == "send_level":
+        assert t.slot_index is not None
+        return format_slot_subpath("Sends", t.slot_index), AUTO_PARAM_SEND_LEVEL
+    if t.kind == "send_on":
+        assert t.slot_index is not None
+        return format_slot_subpath("Sends", t.slot_index), AUTO_PARAM_SEND_ON
+    if t.kind in ("insert_bypass", "insert_param"):
+        assert t.slot_index is not None
+        ins = next((i for i in inserts if i.slot_index == t.slot_index), None)
+        if ins is None:
+            raise CprValidationError(f"Track {track_name!r} has no insert configured in slot {t.slot_index}")
+        uid = ins.plugin_uid.strip().strip("{}").replace("-", "").upper()
+        dpath = f"{format_slot_subpath('Inserts', t.slot_index)}\\{uid}-{ins.instance_index}"
+        if t.kind == "insert_bypass":
+            if ins.bypass_tag is None:
+                raise CprValidationError(
+                    f"Insert {ins.plugin_name!r} in slot {t.slot_index} on track {track_name!r} requires bypass_tag for insert_bypass automation"
+                )
+            if isinstance(ins.bypass_tag, bool) or not (0 <= ins.bypass_tag <= 0xFFFF):
+                raise CprValidationError(
+                    f"Insert BypassTag must be in 0..65535, got {ins.bypass_tag!r} "
+                    "(32-bit VST3 parameter IDs use sequential 16-bit automation tags via CprAutomationTarget.insert_param)"
+                )
+            return dpath, ins.bypass_tag << 16
+        assert t.param_tag is not None
+        return dpath, t.param_tag << 16
+    if t.kind == "channel_eq_param":
+        raise CprValidationError(
+            f"channel_eq_param automation on {track_name!r} requires a template track with StripFolder Channel EQ"
+        )
+    assert t.param_id is not None
+    return t.device_path or "", t.param_id
+
+
+def _resolve_offline_automation(
+    specs: Sequence[CprAutomationLaneSpec],
+    *,
+    track_name: str,
+    is_vca: bool,
+    inserts: Sequence[InsertBlueprint],
+    expanded: bool,
+) -> tuple[tuple[ResolvedAutomationLane, ...], bool, bool, bool]:
+    if not isinstance(expanded, bool):
+        raise CprValidationError(f"automation_expanded must be bool, got {expanded!r}")
+    if not specs:
+        return (), expanded, False, False
+    items: list[tuple[str, int, CprAutomationLaneSpec]] = []
+    seen: set[tuple[str, int]] = set()
+    dev_read: dict[str, bool] = {}
+    dev_write: dict[str, bool] = {}
+    for sp in specs:
+        if not isinstance(sp, CprAutomationLaneSpec):
+            raise CprValidationError(f"automation_lanes entries must be CprAutomationLaneSpec, got {type(sp).__name__}")
+        dpath, pid = _resolve_offline_target_wire(sp, track_name, is_vca=is_vca, inserts=inserts)
+        if (dpath, pid) in seen:
+            raise CprValidationError(f"Duplicate automation target on track {track_name!r}: {sp.target!r}")
+        seen.add((dpath, pid))
+        if sp.read_enabled is not None:
+            if dpath in dev_read and dev_read[dpath] != sp.read_enabled:
+                raise CprValidationError(f"Conflicting read_enabled values for sub-device {dpath!r} on {track_name!r}")
+            dev_read[dpath] = sp.read_enabled
+        if sp.write_enabled is not None:
+            if dpath in dev_write and dev_write[dpath] != sp.write_enabled:
+                raise CprValidationError(f"Conflicting write_enabled values for sub-device {dpath!r} on {track_name!r}")
+            dev_write[dpath] = sp.write_enabled
+        items.append((dpath, pid, sp))
+    activated_devs: set[str] = {dp for dp, _pid, sp in items if sp.points}
+    sub_r: dict[str, bool] = {}
+    sub_w: dict[str, bool] = {}
+    for dp, _pid, _sp in items:
+        if dp == "" or dp in sub_r:
+            continue
+        sub_r[dp] = dev_read[dp] if dp in dev_read else (dp in activated_devs)
+        sub_w[dp] = dev_write.get(dp, False)
+    any_read = any(sub_r.values()) or any(dev_read.get(dp, True) for dp in activated_devs) or any(dev_read.values())
+    root_r = dev_read[""] if "" in dev_read else any_read
+    root_w = dev_write.get("", False)
+    sub_r[""] = root_r
+    sub_w[""] = root_w
+    resolved: list[ResolvedAutomationLane] = []
+    for dp, pid, sp in items:
+        eff_r, eff_w = sub_r[dp], sub_w[dp]
+        def_disc, def_bip = default_lane_flags_for_target(sp.target)
+        disc = sp.discrete if sp.discrete is not None else def_disc
+        bip = sp.bipolar if sp.bipolar is not None else def_bip
+        vis = sp.visible if sp.visible is not None else bool(sp.points)
+        height = sp.height_px if sp.height_px is not None else (DEFAULT_AUTOMATION_LANE_HEIGHT_PX if vis else 0)
+        flags = (AUTO_FLAG_DISCRETE if disc else 0) | (AUTO_FLAG_BIPOLAR if bip else 0) | (AUTO_FLAG_VISIBLE if vis else 0)
+        resolved.append(ResolvedAutomationLane(dp, pid, sp.points, eff_r, eff_w, height, flags))
+    return tuple(resolved), expanded, root_r, root_w
 
 
 def _resolve_send_blueprints(
@@ -1064,6 +1232,9 @@ def _encode_device_node(
     if kind == "vca":
         id_str = _format_numbered_id("VCAChannel", alloc.next_vca_num)
         alloc.next_vca_num += 1
+        auto_lanes, auto_exp, auto_rr, auto_rw = _resolve_offline_automation(
+            req.automation_lanes, track_name=req.name, is_vca=True, inserts=(), expanded=req.automation_expanded
+        )
         bp = DeviceTrackBlueprint(
             kind="vca",
             name=req.name,
@@ -1074,6 +1245,11 @@ def _encode_device_node(
             color_index=req.color_index,
             vca_group=req.vca_group,
             vca_controls_group=req.controls_group,
+            automation_lanes=auto_lanes,
+            automation_expanded=auto_exp,
+            automation_root_read=auto_rr,
+            automation_root_write=auto_rw,
+            height_px=req.height_px,
         )
     else:
         buid, rec_uid = state.pre_bus_uids[id(req)]
@@ -1090,6 +1266,10 @@ def _encode_device_node(
         for snd in resolved_sends:
             if snd.destination_bus_uid == buid:
                 raise CprValidationError(f"{kind} channel {req.name!r} cannot send to itself (bus UID {buid})")
+        resolved_ins = _resolve_insert_blueprints(req.inserts, alloc.plugin_instance_counts)
+        auto_lanes, auto_exp, auto_rr, auto_rw = _resolve_offline_automation(
+            req.automation_lanes, track_name=req.name, is_vca=False, inserts=resolved_ins, expanded=req.automation_expanded
+        )
         bp = DeviceTrackBlueprint(
             kind=kind,
             name=req.name,
@@ -1107,8 +1287,13 @@ def _encode_device_node(
             output_bus_enabled=req.output_bus_enabled,
             color_index=req.color_index,
             vca_group=req.vca_group,
-            inserts=_resolve_insert_blueprints(req.inserts, alloc.plugin_instance_counts),
+            inserts=resolved_ins,
             sends=resolved_sends,
+            automation_lanes=auto_lanes,
+            automation_expanded=auto_exp,
+            automation_root_read=auto_rr,
+            automation_root_write=auto_rw,
+            height_px=req.height_px,
         )
     return build_device_track_event(bp, cur, ctx, pan_law_code=state.pan_law_code)
 
@@ -1131,6 +1316,10 @@ def _encode_audio_node(
     channels = _resolve_track_channels(trk.channels, inferred_ch, trk.name)
     out_uid = _resolve_bus_uid(trk.output_bus, state.bus_lookup, state.default_out)
     alloc = state.alloc
+    resolved_ins = _resolve_insert_blueprints(trk.inserts, alloc.plugin_instance_counts)
+    auto_lanes, auto_exp, auto_rr, auto_rw = _resolve_offline_automation(
+        trk.automation_lanes, track_name=trk.name.strip(), is_vca=False, inserts=resolved_ins, expanded=trk.automation_expanded
+    )
     bp = AudioTrackBlueprint(
         name=trk.name.strip(),
         id_string=f"Audio {alloc.next_audio_num:02d}",
@@ -1147,8 +1336,13 @@ def _encode_audio_node(
         output_bus_enabled=trk.output_bus_enabled,
         color_index=trk.color_index,
         vca_group=trk.vca_group,
-        inserts=_resolve_insert_blueprints(trk.inserts, alloc.plugin_instance_counts),
+        inserts=resolved_ins,
         sends=_resolve_send_blueprints(trk.sends, state.bus_lookup),
+        automation_lanes=auto_lanes,
+        automation_expanded=auto_exp,
+        automation_root_read=auto_rr,
+        automation_root_write=auto_rw,
+        height_px=trk.height_px,
     )
     alloc.next_audio_num += 1
     alloc.next_runtime_id += 200
@@ -1204,6 +1398,7 @@ def _encode_node_sequence(
                 color_index=fnode.request.color_index,
                 expanded=fnode.request.expanded,
                 group_track_ref=grp_ref,
+                height_px=fnode.request.height_px,
             )
             tid = state.alloc.next_track_id
             state.alloc.next_track_id += 1
@@ -1246,7 +1441,7 @@ def _apply_planned_batches(
         batch_clips: list[tuple[str, int]] = []
         state.batch_insert_pos = insert_pos
         state.batch_known_clips.clear()
-        payload, _grp, _ctx = _encode_node_sequence(nodes, insert_pos, ctx, state, track_map_entries, batch_clips)
+        payload, _grp, next_ctx = _encode_node_sequence(nodes, insert_pos, ctx, state, track_map_entries, batch_clips)
         delta = len(payload)
         arr = splice_arrangement_bytes(
             arr,
@@ -1260,11 +1455,33 @@ def _apply_planned_batches(
                 extra_track_map_entries=tuple(track_map_entries),
             ),
         )
+        intro_auto = [
+            (cname, new_off)
+            for cname, old_off, new_off in (
+                ("MAutomationNode", ctx.mautonode_class_off, next_ctx.mautonode_class_off),
+                ("MAutomationTrackEvent", ctx.mautotrack_ev_class_off, next_ctx.mautotrack_ev_class_off),
+                ("MAutoListNode", ctx.mautolist_class_off, next_ctx.mautolist_class_off),
+                ("MAutomationTrack", ctx.mautotrack_class_off, next_ctx.mautotrack_class_off),
+                ("MParamEvent", ctx.mparamevent_class_off, next_ctx.mparamevent_class_off),
+                ("MParamEventCurveRationalBezier", ctx.volcurve_bezier_class_off, next_ctx.volcurve_bezier_class_off),
+            )
+            if old_off is None and new_off is not None
+        ]
+        demote_edits: list[tuple[int, int]] = []
+        if intro_auto:
+            arr, demote_edits = demote_later_inline_auto_classes_with_edits(arr, insert_pos + delta, intro_auto)
         state.pending_clips = [(nm, ref + delta if ref >= insert_pos else ref) for nm, ref in state.pending_clips]
         state.pending_clips.extend(batch_clips)
         state.known_clips = {k: (ref + delta if ref >= insert_pos else ref) for k, ref in state.known_clips.items()}
         for k, ref in state.batch_known_clips.items():
             state.known_clips[k] = min(state.known_clips[k], ref) if k in state.known_clips else ref
+        for edit_pos, neg_delta in demote_edits:
+            state.pending_clips = [
+                (nm, ref + neg_delta if ref >= edit_pos else ref) for nm, ref in state.pending_clips
+            ]
+            state.known_clips = {
+                k: (ref + neg_delta if ref >= edit_pos else ref) for k, ref in state.known_clips.items()
+            }
         state.batch_known_clips.clear()
     return arr
 
@@ -1285,6 +1502,227 @@ def _check_audio_basename_collisions(request: OfflineCprWriteRequest) -> None:
                     f"Audio filename collision for {src.name!r}: {prev} and {src} cannot both map to one Audio/ directory"
                 )
             seen[key] = src
+
+
+def _extract_visible_lane_rows(
+    arr: bytes,
+    ct: dict[int, tuple[str, int]],
+    rel_s: int,
+    rel_e: int,
+) -> list[tuple[int, int]]:
+    noh = next(iter_archive_class_instances(arr, ct, "MAutomationNode", rel_s, rel_e), None)
+    if noh is None:
+        return []
+    text, after_str = read_arch_bom_str(arr, noh.payload_offset, noh.end_offset)
+    if text is None or after_str + 4 > noh.end_offset:
+        return []
+    cur = after_str + 4
+    for _ in range(2):
+        _oh, _ref, nxt = read_arch_obj_or_ref(arr, cur, ct, noh.end_offset)
+        if nxt == cur:
+            return []
+        cur = nxt
+    if cur + 6 > noh.end_offset:
+        return []
+    lane_count = int(struct.unpack_from(">H", arr, cur + 4)[0])
+    cur += 6
+    visible_lanes: list[tuple[int, int]] = []
+    for _ in range(min(lane_count, 2048)):
+        loh = read_archive_object_header(arr, cur, ct, limit=noh.end_offset)
+        if loh is None or loh.class_name != "MAutomationTrackEvent":
+            break
+        if loh.payload_offset + 26 <= loh.end_offset - 8:
+            flags = int(struct.unpack_from(">I", arr, loh.end_offset - 4)[0])
+            if flags & AUTO_FLAG_VISIBLE:
+                al = read_archive_object_header(arr, loh.payload_offset + 26, ct, limit=loh.end_offset)
+                h_px = DEFAULT_AUTOMATION_LANE_HEIGHT_PX
+                if al is not None and al.class_name == "MAutoListNode" and al.end_offset + 12 <= loh.end_offset - 8:
+                    at_start = al.end_offset + 4
+                    _at_oh, _at_ref, after_at = read_arch_obj_or_ref(arr, at_start, ct, loh.end_offset - 8)
+                    if after_at > at_start and after_at + 4 <= loh.end_offset - 8:
+                        raw_h = int(struct.unpack_from(">I", arr, after_at)[0])
+                        if raw_h > 0:
+                            h_px = raw_h
+                visible_lanes.append((loh.payload_offset - 8, h_px))
+        cur = loh.end_offset
+    _root_oh, _root_ref, after_root = read_arch_obj_or_ref(arr, cur, ct, noh.end_offset)
+    if after_root == cur or after_root + 2 > noh.end_offset:
+        return []
+    if not struct.unpack_from(">H", arr, after_root)[0]:
+        return []
+    return visible_lanes
+
+
+def _collect_visible_layout_rows(arr: bytes) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    ct = build_archive_class_table(arr)
+    tracks, folders = scan_arrangement_structure(arr, class_table=ct)
+    _moff, _mend, entries = locate_track_id_map(arr, ct)
+    ref_to_tid: dict[int, int] = {ref: tid for tid, ref in entries}
+    next_tid = max((tid for tid, _ in entries), default=0) + 1
+    folders_by_ref = {fld.abs_folder_payload_offset - 8: fld for fld in folders}
+    tracks_by_ref = {trk.abs_payload_offset - 8: trk for trk in tracks}
+    linked_group_refs = {fld.group_track_ref for fld in folders if fld.group_track_ref is not None}
+    rows: list[tuple[int, int]] = []
+    extra_tids: list[tuple[int, int]] = []
+
+    def _emit_lanes(pay_off: int, end_off: int) -> None:
+        nonlocal next_tid
+        for lane_ref, lane_h in _extract_visible_lane_rows(arr, ct, pay_off, end_off):
+            tid = ref_to_tid.get(lane_ref)
+            if tid is None:
+                if next_tid > 0xFFFF:
+                    raise CprValidationError("Track-ID map overflow while registering visible automation lanes")
+                tid = next_tid
+                next_tid += 1
+                ref_to_tid[lane_ref] = tid
+                extra_tids.append((tid, lane_ref))
+            rows.append((tid, lane_h))
+
+    def _walk(tl_hdr: ArchiveObjectHeader) -> None:
+        text, after_str = read_arch_bom_str(arr, tl_hdr.payload_offset, tl_hdr.end_offset)
+        if text is None or after_str + 18 > tl_hdr.end_offset:
+            return
+        count = int(struct.unpack_from(">I", arr, after_str + 14)[0])
+        cur = after_str + 18
+        for _ in range(min(count, 4096)):
+            chdr = read_archive_object_header(arr, cur, ct, limit=tl_hdr.end_offset)
+            if chdr is None:
+                break
+            ref = chdr.payload_offset - 8
+            if chdr.class_name == "MFolderTrack":
+                fld = folders_by_ref.get(ref)
+                tid = ref_to_tid.get(ref)
+                if tid is not None:
+                    fh = (
+                        fld.fixed_height_px
+                        if (fld is not None and fld.fixed_height_px is not None)
+                        else ((fld.height_px if fld is not None else 0) or CPR_TRACK_HEIGHT_DEFAULT_PX)
+                    )
+                    rows.append((tid, fh))
+                if fld is not None and fld.group_track_ref is not None and fld.group_track_ref in tracks_by_ref:
+                    grp = tracks_by_ref[fld.group_track_ref]
+                    _emit_lanes(grp.abs_payload_offset, grp.abs_end_offset)
+                if fld is None or fld.expanded:
+                    sub_tl = read_archive_object_header(arr, chdr.payload_offset + 26, ct, limit=chdr.end_offset)
+                    if sub_tl is not None and sub_tl.class_name == "MTrackList":
+                        _walk(sub_tl)
+            elif chdr.class_name in ("MAudioTrackEvent", "MDeviceTrackEvent") and ref not in linked_group_refs:
+                trk = tracks_by_ref.get(ref)
+                tid = ref_to_tid.get(ref)
+                if tid is not None:
+                    rows.append((tid, (trk.height_px if trk is not None else 0) or CPR_TRACK_HEIGHT_DEFAULT_PX))
+                if trk is not None:
+                    _emit_lanes(trk.abs_payload_offset, trk.abs_end_offset)
+            cur = chdr.end_offset
+
+    pa = read_archive_object_header(arr, 0, ct)
+    mroot = read_archive_object_header(arr, pa.payload_offset, ct, limit=pa.end_offset) if pa else None
+    root_tl = read_archive_object_header(arr, mroot.payload_offset + 26, ct, limit=mroot.end_offset) if mroot else None
+    if root_tl is not None and root_tl.class_name == "MTrackList":
+        _walk(root_tl)
+    return rows, extra_tids
+
+
+def _validate_request_zoom(request: OfflineCprWriteRequest) -> tuple[float | None, float | None, float | None]:
+    zl = _check_finite_real(request.zoom_left, "zoom_left", allow_neg=True) if request.zoom_left is not None else None
+    zr = _check_finite_real(request.zoom_right, "zoom_right", allow_neg=True) if request.zoom_right is not None else None
+    zf = (
+        _check_finite_real(request.zoom_factor, "zoom_factor", strictly_pos=True)
+        if request.zoom_factor is not None
+        else None
+    )
+    if zl is not None and zr is not None and zr <= zl:
+        raise CprValidationError(f"zoom_right ({zr}) must be greater than zoom_left ({zl})")
+    return zl, zr, zf
+
+
+def _sync_zero_donor_layouts(
+    out_bytes: bytes,
+    zl: float | None,
+    zr: float | None,
+    zf: float | None,
+) -> bytes:
+    eff_zl = zl if zl is not None else 0.0
+    eff_zr = zr if zr is not None else (eff_zl + 16.0)
+    if not math.isfinite(eff_zr) or eff_zr <= eff_zl:
+        raise CprValidationError(f"zoom_right ({eff_zr}) must be finite and greater than zoom_left ({eff_zl})")
+    eff_zf = zf if zf is not None else 0.006
+    hdr = parse_cpr_container(out_bytes, allow_legacy=False)
+    arr_sec = find_arch_section(hdr, "Arrangement1")
+    if arr_sec is None:
+        return out_bytes
+    arr = out_bytes[arr_sec.payload_offset : arr_sec.end_offset]
+    rows, extra_tids = _collect_visible_layout_rows(arr)
+    result = out_bytes
+    if extra_tids:
+        arr = splice_arrangement_bytes(
+            arr, ArchRelocationOp(start=0, end=0, replacement=b"", extra_track_map_entries=tuple(extra_tids))
+        )
+        result = replace_section_payload(result, hdr.sections.index(arr_sec), arr)
+    wl_pl = build_minimal_window_layouts_section(
+        vertical_scroll=0, zoom_left=eff_zl, zoom_right=eff_zr, zoom_factor=eff_zf, track_lists=rows
+    )
+    pl_pl = build_minimal_project_layouts_section(
+        vertical_scroll=0, zoom_left=eff_zl, zoom_right=eff_zr, zoom_factor=eff_zf, track_lists=rows
+    )
+    for sec_name, new_pl in (("WindowLayouts", wl_pl), ("ProjectLayouts", pl_pl)):
+        cur_hdr = parse_cpr_container(result, allow_legacy=False)
+        sec = find_arch_section(cur_hdr, sec_name)
+        if sec is not None:
+            result = replace_section_payload(result, cur_hdr.sections.index(sec), new_pl)
+    return result
+
+
+def _finalize_offline_cpr_bytes(
+    out_bytes: bytes,
+    request: OfflineCprWriteRequest,
+    *,
+    is_zero_donor: bool,
+) -> bytes:
+    zl, zr, zf = _validate_request_zoom(request)
+    if not is_zero_donor and request.project_dir.strip():
+        out_bytes = sync_project_paths_if_present(
+            out_bytes, project_dir=request.project_dir, project_name=request.project_name
+        )
+    if request.master_channel is not None:
+        mc = request.master_channel
+        if not isinstance(mc.automation_expanded, bool):
+            raise CprValidationError(f"master automation_expanded must be bool, got {mc.automation_expanded!r}")
+        if mc.automation_lanes:
+            out_bytes = patch_automation(
+                out_bytes, "Stereo Out", mc.automation_lanes, expanded=mc.automation_expanded, track_index=0
+            )
+        elif mc.automation_expanded:
+            out_bytes = patch_automation_state(out_bytes, "Stereo Out", expanded=True, track_index=0)
+    if is_zero_donor:
+        out_bytes = _sync_zero_donor_layouts(out_bytes, zl, zr, zf)
+    if request.initial_view is not None:
+        eff_zl = zl if zl is not None else (0.0 if zr is None else None)
+        out_bytes = set_window_view(
+            out_bytes,
+            view=request.initial_view,
+            vertical_scroll=0,
+            zoom_left=eff_zl,
+            zoom_right=zr,
+            zoom_factor=zf,
+            deselect_tracks=request.deselect_tracks,
+        )
+    elif not is_zero_donor and (zl is not None or zr is not None or zf is not None):
+        out_bytes = set_window_view(
+            out_bytes,
+            view=None,
+            vertical_scroll=None,
+            zoom_left=zl,
+            zoom_right=zr,
+            zoom_factor=zf,
+            deselect_tracks=request.deselect_tracks,
+        )
+    elif request.deselect_tracks:
+        out_bytes = deselect_all_tracks(out_bytes)
+    post_check = verify_cpr_container(out_bytes, allow_legacy=False)
+    if not post_check.ok:
+        raise CprCorruptFileError(f"Generated .cpr failed post-write validation: {'; '.join(post_check.errors)}")
+    return out_bytes
 
 
 def build_offline_cpr_bytes(request: OfflineCprWriteRequest) -> tuple[bytes, OfflineCprWriteResult]:
@@ -1333,16 +1771,9 @@ def build_offline_cpr_bytes(request: OfflineCprWriteRequest) -> tuple[bytes, Off
     arr = _apply_planned_batches(arr, batches, state)
     arr = insert_pool_clip_entries(arr, state.pending_clips)
 
-    out_bytes = replace_section_payload(base_bytes, arr_idx, arr)
-    if request.initial_view is not None:
-        out_bytes = set_window_view(
-            out_bytes, view=request.initial_view, vertical_scroll=0, zoom_left=0.0, deselect_tracks=request.deselect_tracks
-        )
-    elif request.deselect_tracks:
-        out_bytes = deselect_all_tracks(out_bytes)
-    post_check = verify_cpr_container(out_bytes, allow_legacy=False)
-    if not post_check.ok:
-        raise CprCorruptFileError(f"Generated .cpr failed post-write validation: {'; '.join(post_check.errors)}")
+    out_bytes = _finalize_offline_cpr_bytes(
+        replace_section_payload(base_bytes, arr_idx, arr), request, is_zero_donor=is_zero_donor
+    )
     result = OfflineCprWriteResult(
         output_path=None,
         byte_size=len(out_bytes),
@@ -1412,6 +1843,7 @@ def write_offline_cpr_session(
     """Atomically write an offline Cubase/Nuendo ``.cpr`` project (and optionally copy audio files)."""
     if not isinstance(overwrite_source, bool):
         raise CprValidationError(f"overwrite_source must be bool, got {overwrite_source!r}")
+    logical_out = Path(os.path.abspath(output_path))
     out_path = Path(output_path).resolve()
     if request.template_path is not None and not overwrite_source:
         tpl_path = _validate_template_path(request.template_path)
@@ -1419,11 +1851,13 @@ def write_offline_cpr_session(
             raise CprValidationError(
                 f"Refusing to overwrite template_path in place ({out_path}); pass overwrite_source=True to allow"
             )
-    target_audio_dir = Path(request.audio_dir).resolve() if request.audio_dir is not None else (out_path.parent / "Audio")
+    target_audio_dir = (
+        Path(os.path.abspath(request.audio_dir)) if request.audio_dir is not None else (logical_out.parent / "Audio")
+    )
     eff_req = replace(
         request,
-        project_name=request.project_name or out_path.name,
-        project_dir=request.project_dir or str(out_path.parent),
+        project_name=request.project_name or logical_out.name,
+        project_dir=request.project_dir or str(logical_out.parent),
         audio_dir=target_audio_dir if (request.copy_audio_files or request.audio_dir is not None) else None,
     )
     raw, res = build_offline_cpr_bytes(eff_req)

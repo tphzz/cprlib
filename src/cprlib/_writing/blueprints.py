@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 import math
+from pathlib import Path
 import struct
 import uuid
 
@@ -18,6 +19,7 @@ from .._core.models import (
     CprVolumeCurvePoint,
 )
 from .._core.units import (
+    CPR_TRACK_HEIGHT_DEFAULT_PX,
     CPR_VOLUME_UNITY_RAW,
     db_to_linear_gain,
     db_to_pre_gain_raw,
@@ -28,6 +30,7 @@ from .archive import (
     encode_arch_inline_chain,
     locate_tempo_and_sig_refs,
 )
+from .automation import AutomationClassOffsets, ResolvedAutomationLane, build_automation_node_bytes
 from .blueprint_helpers import (
     rec_f64,
     rec_i64,
@@ -106,7 +109,10 @@ class ArchClassContext:
     mdevicetrack_ev_class_off: int | None = None
     mtrack_class_off: int | None = None
     mautonode_class_off: int | None = None
+    mautotrack_ev_class_off: int | None = None
+    mautolist_class_off: int | None = None
     mautotrack_class_off: int | None = None
+    mparamevent_class_off: int | None = None
     maudiotrack_ev_class_off: int | None = None
     maudiotrack_class_off: int | None = None
     maudio_ev_class_off: int | None = None
@@ -140,7 +146,10 @@ def resolve_class_context_before(arr: bytes, insert_pos: int) -> ArchClassContex
         mdevicetrack_ev_class_off=_first_before("MDeviceTrackEvent"),
         mtrack_class_off=_first_before("MTrack"),
         mautonode_class_off=_first_before("MAutomationNode"),
+        mautotrack_ev_class_off=_first_before("MAutomationTrackEvent"),
+        mautolist_class_off=_first_before("MAutoListNode"),
         mautotrack_class_off=_first_before("MAutomationTrack"),
+        mparamevent_class_off=_first_before("MParamEvent"),
         maudiotrack_ev_class_off=_first_before("MAudioTrackEvent"),
         maudiotrack_class_off=_first_before("MAudioTrack"),
         maudio_ev_class_off=_first_before("MAudioEvent"),
@@ -187,6 +196,11 @@ class AudioTrackBlueprint:
     inserts: tuple[InsertBlueprint, ...] = ()
     sends: tuple[SendBlueprint, ...] = ()
     selected: bool = False
+    automation_lanes: tuple[ResolvedAutomationLane, ...] = ()
+    automation_expanded: bool = False
+    automation_root_read: bool = False
+    automation_root_write: bool = False
+    height_px: int = CPR_TRACK_HEIGHT_DEFAULT_PX
 
 
 @dataclass(frozen=True)
@@ -413,21 +427,47 @@ def build_minimal_devices_section(
     return encode_arch_inline_chain((("CmObject", 0), ("FAttributes", 0)), body)
 
 
+def build_track_lists_record(entries: Sequence[tuple[int, int]]) -> CprRecord:
+    """Build a ``Controller[0]/TrackLists`` record from ``(track_uid, height_px)`` pairs."""
+    uids: list[int] = []
+    rows: list[tuple[CprRecord, ...]] = []
+    for tid, height in entries:
+        _validate_nonneg_i64(tid, "TrackLists UID")
+        _validate_nonneg_i64(height, "TrackLists Height")
+        uids.append(tid)
+        rows.append(
+            (
+                rec_i64("Height", height),
+                rec_i64("TrackViewHeight", CPR_TRACK_HEIGHT_DEFAULT_PX),
+                rec_i64("EditorHeight", 400),
+                rec_i64("EditState", 0),
+            )
+        )
+    return rec_record_arr(
+        "TrackLists",
+        ((rec_i64("snapped", 1), rec_i64_arr("UID", uids), rec_record_arr("TrackListEntry", rows)),),
+    )
+
+
 def _build_parrange_window_records(
     *,
     vertical_scroll: int = 0,
     zoom_left: float = 0.0,
     zoom_right: float = 16.0,
+    zoom_factor: float = 0.006,
     maximized: bool = True,
+    track_lists: Sequence[tuple[int, int]] | None = None,
 ) -> tuple[CprRecord, CprRecord]:
-    ctrl_group = (
+    ctrl_items: list[CprRecord] = [
         rec_i64("VerticalScroll", vertical_scroll),
         rec_f64("DataZoom", 1.0),
         rec_str("leftzone tab path", "project:leftzone:TrackInspectorID", bom=False),
         rec_str("rightzone tab path", "project:rightzone:MediaRackID", bom=False),
         rec_str("lowerzone tab path", "project:lowerzone:EditorZoneID", bom=False),
         rec_i64("TrackControlsWidth", 332),
-    )
+    ]
+    if track_lists:
+        ctrl_items.append(build_track_lists_record(track_lists))
     state = rec_obj(
         "State",
         (
@@ -442,7 +482,7 @@ def _build_parrange_window_records(
             rec_obj("FrameRect", (rec_i64("L", 0), rec_i64("T", 0), rec_i64("R", 1920), rec_i64("B", 1080))),
             rec_f64("Zoom Left", zoom_left),
             rec_f64("Zoom Right", zoom_right),
-            rec_f64("Zoom Factor", 0.006),
+            rec_f64("Zoom Factor", zoom_factor),
             rec_i64("Is PPQLinear", 1),
             rec_i64("StationaryCursorOnOff", 0),
             rec_i64("AutoscrollOnOff", 1),
@@ -450,7 +490,7 @@ def _build_parrange_window_records(
             rec_i64("Time Scale Perspective", 0),
             rec_i64("SnapMode", 0),
             rec_i64("SnapOnOff", 1),
-            rec_record_arr("Controller", (ctrl_group,)),
+            rec_record_arr("Controller", (tuple(ctrl_items),)),
             rec_i64("Solo", 0),
             rec_i64("EditActiveContextOnly", 0),
             rec_i64("ShowPartBorders", 0),
@@ -466,11 +506,19 @@ def build_minimal_window_layouts_section(
     *,
     vertical_scroll: int = 0,
     zoom_left: float = 0.0,
+    zoom_right: float = 16.0,
+    zoom_factor: float = 0.006,
     maximized: bool = True,
+    track_lists: Sequence[tuple[int, int]] | None = None,
 ) -> bytes:
     """Build a minimal ``WindowLayouts`` (``UWindowLayout v0``) opening a Project window."""
     fid, state = _build_parrange_window_records(
-        vertical_scroll=vertical_scroll, zoom_left=zoom_left, maximized=maximized
+        vertical_scroll=vertical_scroll,
+        zoom_left=zoom_left,
+        zoom_right=zoom_right,
+        zoom_factor=zoom_factor,
+        maximized=maximized,
+        track_lists=track_lists,
     )
     layout_guid = uuid.uuid4().hex.upper().encode("ascii") + b"\x00"
     body = (
@@ -486,11 +534,19 @@ def build_minimal_project_layouts_section(
     *,
     vertical_scroll: int = 0,
     zoom_left: float = 0.0,
+    zoom_right: float = 16.0,
+    zoom_factor: float = 0.006,
     maximized: bool = True,
+    track_lists: Sequence[tuple[int, int]] | None = None,
 ) -> bytes:
     """Build a minimal ``ProjectLayouts`` (``FAttributes v0``) opening a Project window."""
     fid, state = _build_parrange_window_records(
-        vertical_scroll=vertical_scroll, zoom_left=zoom_left, maximized=maximized
+        vertical_scroll=vertical_scroll,
+        zoom_left=zoom_left,
+        zoom_right=zoom_right,
+        zoom_factor=zoom_factor,
+        maximized=maximized,
+        track_lists=track_lists,
     )
     ws_guid = uuid.uuid4().hex.upper()
     none_ws = (
@@ -517,6 +573,27 @@ def build_minimal_project_layouts_section(
         )
     )
     return encode_arch_inline_chain((("CmObject", 0), ("FAttributes", 0)), body)
+
+
+def normalize_project_paths(project_name: str, project_dir: str) -> tuple[str, str, str, str]:
+    """Normalize ``(project_name, project_dir)`` into ``(cpr_name, folder_name, parent_dir_sep, proj_dir_sep)``."""
+    raw_name = project_name.strip()
+    cpr_name = (Path(raw_name).name if raw_name else "") or "Untitled.cpr"
+    if not cpr_name.casefold().endswith(".cpr"):
+        cpr_name += ".cpr"
+    raw_dir = project_dir.strip()
+    if raw_dir:
+        is_posix = "/" in raw_dir and "\\" not in raw_dir
+        trimmed = raw_dir.rstrip("/\\")
+        if is_posix:
+            parts = trimmed.rsplit("/", 1)
+            folder_name = parts[-1] or "Project"
+            parent_str = (parts[0] or "/") if len(parts) == 2 else "/"
+            return cpr_name, folder_name, ensure_trailing_sep(parent_str), ensure_trailing_sep(trimmed or "/")
+        p = Path(raw_dir)
+        folder_name = p.name or "Project"
+        return cpr_name, folder_name, ensure_trailing_sep(str(p.parent)), ensure_trailing_sep(raw_dir)
+    return cpr_name, "Project", ".\\", ".\\Project\\"
 
 
 def build_fnpath_payload(
@@ -642,6 +719,8 @@ def _validate_audio_track_blueprint(spec: AudioTrackBlueprint) -> tuple[float, f
     if not isinstance(spec.phase_invert, bool) or not isinstance(spec.selected, bool) or not isinstance(spec.output_bus_enabled, bool) or not isinstance(spec.muted, bool):
         raise CprValidationError("Track phase_invert, muted, selected, and output_bus_enabled flags must be booleans")
     _validate_nonneg_i64(spec.runtime_id, "runtime_id")
+    if isinstance(spec.height_px, bool) or not isinstance(spec.height_px, int) or not (1 <= spec.height_px <= 0xFFFFFFFF):
+        raise CprValidationError(f"Audio track {spec.name!r} height_px must be an int in [1, 0xFFFFFFFF], got {spec.height_px!r}")
     _validate_nonneg_i64(spec.bus_uid, "bus_uid")
     _validate_nonneg_i64(spec.output_bus_uid, "output_bus_uid")
     if spec.input_bus_uid is not None:
@@ -1138,14 +1217,44 @@ def build_audio_track_event(
     mt_obj = _arch_obj_or_ref(cur_ctx.maudiotrack_class_off, (("MAudioTrack", 0),), track_payload)
     mt_class_off = cur_ctx.maudiotrack_class_off if cur_ctx.maudiotrack_class_off is not None else mt_off
 
-    auto_trk = _arch_obj_or_ref(cur_ctx.mautotrack_class_off, (("MAutomationTrack", 2),), struct.pack(">IHQ", 0, 2, 0))
-    auto_node = _arch_obj_or_ref(
-        cur_ctx.mautonode_class_off,
-        (("MAutomationNode", 1),),
-        encode_arch_bom("Automation") + struct.pack(">IQQIH", 0, cur_ctx.tempo_ref, cur_ctx.sig_ref, 0, 0) + auto_trk + b"\x00\x00",
+    auto_node, updated_ctx = _encode_track_automation(spec, mt_off + len(mt_obj) + 12, replace(cur_ctx, maudiotrack_class_off=mt_class_off))
+    body = prefix26 + ml_obj + props + mt_obj + struct.pack(">IQ", spec.height_px, 0) + auto_node + struct.pack(">Q", 0)
+    return ev_hdr + struct.pack(">Q", len(body)) + body, track_ref, pool_clips, updated_ctx
+
+
+def _encode_track_automation(
+    spec: AudioTrackBlueprint | DeviceTrackBlueprint,
+    auto_off: int,
+    ctx: ArchClassContext,
+) -> tuple[bytes, ArchClassContext]:
+    auto_ctx = AutomationClassOffsets(
+        tempo_ref=ctx.tempo_ref,
+        sig_ref=ctx.sig_ref,
+        mautonode_class_off=ctx.mautonode_class_off,
+        mautotrack_ev_class_off=ctx.mautotrack_ev_class_off,
+        mautolist_class_off=ctx.mautolist_class_off,
+        mautotrack_class_off=ctx.mautotrack_class_off,
+        mparamevent_class_off=ctx.mparamevent_class_off,
+        bezier_class_off=ctx.volcurve_bezier_class_off,
     )
-    body = prefix26 + ml_obj + props + mt_obj + struct.pack(">IQ", 46, 0) + auto_node + struct.pack(">Q", 0)
-    return ev_hdr + struct.pack(">Q", len(body)) + body, track_ref, pool_clips, replace(cur_ctx, maudiotrack_class_off=mt_class_off)
+    node_bytes, next_auto = build_automation_node_bytes(
+        spec.automation_lanes,
+        expanded=spec.automation_expanded,
+        root_read=spec.automation_root_read,
+        root_write=spec.automation_root_write,
+        base_offset=auto_off,
+        ctx=auto_ctx,
+    )
+    updated = replace(
+        ctx,
+        mautonode_class_off=next_auto.mautonode_class_off,
+        mautotrack_ev_class_off=next_auto.mautotrack_ev_class_off,
+        mautolist_class_off=next_auto.mautolist_class_off,
+        mautotrack_class_off=next_auto.mautotrack_class_off,
+        mparamevent_class_off=next_auto.mparamevent_class_off,
+        volcurve_bezier_class_off=next_auto.bezier_class_off,
+    )
+    return node_bytes, updated
 
 
 def build_device_track_event(
@@ -1184,19 +1293,9 @@ def build_device_track_event(
     mt_off = ml_off + len(ml_obj) + len(props)
     mt_class_off = ctx.mtrack_class_off if ctx.mtrack_class_off is not None else mt_off
     mt_obj = _arch_obj_or_ref(ctx.mtrack_class_off, (("MTrack", 2),), mt_payload)
-    auto_trk = _arch_obj_or_ref(ctx.mautotrack_class_off, (("MAutomationTrack", 2),), struct.pack(">IHQ", 0, 2, 0))
-    auto_node = _arch_obj_or_ref(
-        ctx.mautonode_class_off,
-        (("MAutomationNode", 1),),
-        encode_arch_bom("Automation") + struct.pack(">IQQIH", 0, ctx.tempo_ref, ctx.sig_ref, 0, 0) + auto_trk + b"\x00\x00",
-    )
-    body = prefix26 + ml_obj + props + mt_obj + struct.pack(">IQ", 46, 0) + auto_node
-    updated = replace(
-        ctx,
-        mdevicetrack_ev_class_off=dev_cls,
-        mlistnode_class_off=ml_class_off,
-        mtrack_class_off=mt_class_off,
-    )
+    base_ctx = replace(ctx, mdevicetrack_ev_class_off=dev_cls, mlistnode_class_off=ml_class_off, mtrack_class_off=mt_class_off)
+    auto_node, updated = _encode_track_automation(spec, mt_off + len(mt_obj) + 12, base_ctx)
+    body = prefix26 + ml_obj + props + mt_obj + struct.pack(">IQ", spec.height_px, 0) + auto_node
     return ev_hdr + struct.pack(">Q", len(body)) + body, track_ref, updated
 
 
@@ -1209,6 +1308,7 @@ def build_folder_track_event(
     color_index: int | None = None,
     expanded: bool = True,
     group_track_ref: int | None = None,
+    height_px: int = CPR_TRACK_HEIGHT_DEFAULT_PX,
 ) -> tuple[bytes, int]:
     """Encode a user ``MFolderTrack v0`` wrapping pre-encoded child track blobs.
 
@@ -1216,6 +1316,8 @@ def build_folder_track_event(
     """
     if not isinstance(expanded, bool):
         raise CprValidationError(f"Folder expanded flag must be bool, got {expanded!r}")
+    if isinstance(height_px, bool) or not isinstance(height_px, int) or not (1 <= height_px <= 0xFFFFFFFF):
+        raise CprValidationError(f"Folder {name!r} height_px must be an int in [1, 0xFFFFFFFF], got {height_px!r}")
     folder_chain = (("MTrackEvent", 2), ("MFolderTrack", 0))
     tl_chain = (("MListNode", 0), ("MDataNode", 0), ("MTrackList", 0))
     prefix26 = struct.pack(">Hddd", 0, 0.0, 600.0, 0.0)
@@ -1229,7 +1331,7 @@ def build_folder_track_event(
     if group_track_ref is not None:
         props_list.append(b"tGgF" + struct.pack(">HQ", 0x0012, _validate_nonneg_i64(group_track_ref, "group_track_ref")))
     prop_bag = struct.pack(">I", len(props_list)) + b"".join(props_list)
-    tail = _arch_obj_or_ref(ctx.mtrack_class_off, (("MTrack", 2),), struct.pack(">HQ", 2, 0)) + struct.pack(">I", 46) + b"\x00" * 16
+    tail = _arch_obj_or_ref(ctx.mtrack_class_off, (("MTrack", 2),), struct.pack(">HQ", 2, 0)) + struct.pack(">I", height_px) + b"\x00" * 16
     folder_bytes = _arch_obj_or_ref(ctx.mfolder_class_off, folder_chain, prefix26 + sub_tl + prop_bag + tail)
     rel_obj_ref = _arch_header_len(ctx.mfolder_class_off, folder_chain) - 8
     return folder_bytes, rel_obj_ref

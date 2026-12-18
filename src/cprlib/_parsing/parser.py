@@ -29,9 +29,12 @@ from .._core.models import (
     CprValidationError,
     CprWindowView,
 )
-from .archive import extract_archive_tracks, extract_color_palette, scan_archive_structure
+from .archive import ArchiveTrackSpan, extract_archive_tracks, extract_color_palette, scan_archive_structure
 from .archive_events import extract_archive_pool_and_events
-from .archive_timeline import extract_archive_midi_and_automation, extract_archive_timeline
+from .archive_timeline import (
+    extract_archive_midi_and_automation_with_states,
+    extract_archive_timeline,
+)
 from .arrangement import detect_bpm, extract_arrangement, find_pool_clips
 from .container import find_arch_section, parse_cpr_container
 from .graph_export import build_routing_graph
@@ -120,6 +123,35 @@ def _validate_parse_overrides(sample_rate: int | None, bpm: float | None) -> tup
     ):
         raise CprValidationError(f"bpm must be finite and positive, got {bpm!r}")
     return sample_rate, (float(bpm) if bpm is not None else None)
+
+
+def _attach_archive_midi_and_automation(
+    data: bytes,
+    header: CprHeaderInfo,
+    track_spans: tuple[ArchiveTrackSpan, ...],
+    tracks: tuple[CprTrack, ...],
+    channels: tuple[CprChannel, ...],
+    arch_ct: dict[int, tuple[str, int]] | None,
+) -> tuple[CprTrack, ...]:
+    ch_by_trk = {
+        i: channels[t.channel_index]
+        for i, t in enumerate(tracks)
+        if t.channel_index is not None and 0 <= t.channel_index < len(channels)
+    }
+    midi_by_trk, auto_by_trk, auto_states = extract_archive_midi_and_automation_with_states(
+        data, header, track_spans, class_table=arch_ct, channels_by_track=ch_by_trk
+    )
+    return tuple(
+        replace(
+            t,
+            midi_parts=midi_by_trk.get(i, ()),
+            automation_lanes=(lanes := auto_by_trk.get(i, ())),
+            automation_expanded=auto_states.get(i, (False, False, False))[0],
+            automation_read=auto_states.get(i, (False, False, False))[1] or any(ln.read_enabled for ln in lanes),
+            automation_write=auto_states.get(i, (False, False, False))[2] or any(ln.write_enabled for ln in lanes),
+        )
+        for i, t in enumerate(tracks)
+    )
 
 
 class ParsedCprSession:
@@ -227,12 +259,8 @@ class ParsedCprSession:
                 structure=structure,
                 events_by_track=events_by_track,
             )
-            midi_by_trk, auto_by_trk = extract_archive_midi_and_automation(
-                data, header, structure[0], class_table=arch_ct
-            )
-            tracks = tuple(
-                replace(t, midi_parts=midi_by_trk.get(i, ()), automation_lanes=auto_by_trk.get(i, ()))
-                for i, t in enumerate(tracks)
+            tracks = _attach_archive_midi_and_automation(
+                data, header, structure[0], tracks, channels, arch_ct
             )
         else:
             raw_tracks, pool_clips, resolved_bpm = extract_arrangement(

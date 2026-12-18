@@ -186,12 +186,15 @@ class CprDirectRouting:
 
 
 @dataclass(frozen=True)
-class CprVolumeCurveBezier:
-    """Rational quadratic Bézier segment curvature between two Event Volume Curve points."""
+class CprCurveBezier:
+    """Rational quadratic Bézier segment curvature shared by Event Volume Curves and Track Automation."""
 
     ctrl_x: float
     ctrl_y: float
     weight: float = 1.0
+
+
+CprVolumeCurveBezier = CprCurveBezier
 
 
 @dataclass(frozen=True)
@@ -202,7 +205,7 @@ class CprVolumeCurvePoint:
     gain_linear: float
     gain_db: float | None = None
     position_sec: float | None = None
-    bezier: CprVolumeCurveBezier | None = None
+    bezier: CprCurveBezier | None = None
 
 
 @dataclass(frozen=True)
@@ -211,6 +214,7 @@ class CprChannelEq:
 
     bypass: bool = False
     bands: tuple[CprEqBand, ...] = ()
+    id_string: str | None = None
 
 
 @dataclass(frozen=True)
@@ -333,6 +337,8 @@ class CprFolderNode:
     children: tuple[CprFolderNode, ...] = ()
     group_track_index: int | None = None
     group_channel_index: int | None = None
+    height_px: int = 0
+    height_rows: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -526,12 +532,126 @@ class CprMidiPart:
     flags: int = 0
 
 
+AutomationTargetKind = Literal[
+    "volume",
+    "mute",
+    "pan",
+    "pre_gain",
+    "pre_low_cut_on",
+    "send_level",
+    "send_on",
+    "insert_bypass",
+    "insert_param",
+    "channel_eq_param",
+    "raw",
+]
+
+_VALID_AUTO_KINDS: frozenset[str] = frozenset(
+    {
+        "volume",
+        "mute",
+        "pan",
+        "pre_gain",
+        "pre_low_cut_on",
+        "send_level",
+        "send_on",
+        "insert_bypass",
+        "insert_param",
+        "channel_eq_param",
+        "raw",
+    }
+)
+_SLOT_AUTO_KINDS: frozenset[str] = frozenset({"send_level", "send_on", "insert_bypass", "insert_param"})
+_TAG_AUTO_KINDS: frozenset[str] = frozenset({"insert_param", "channel_eq_param"})
+
+
+def _check_auto_int_range(val: object, label: str, lo: int, hi: int) -> None:
+    if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
+        raise CprValidationError(f"{label} must be an int in [{lo}, {hi}], got {val!r}")
+
+
+@dataclass(frozen=True)
+class CprAutomationTarget:
+    """Canonical address of an automatable Cubase/Nuendo track parameter."""
+
+    kind: AutomationTargetKind
+    slot_index: int | None = None
+    param_tag: int | None = None
+    param_id: int | None = None
+    device_path: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, str) or self.kind not in _VALID_AUTO_KINDS:
+            raise CprValidationError(f"Unsupported automation target kind: {self.kind!r}")
+        if self.kind in _SLOT_AUTO_KINDS:
+            _check_auto_int_range(self.slot_index, "slot_index", 0, 15)
+        elif self.slot_index is not None:
+            raise CprValidationError(f"slot_index is not valid for automation target kind {self.kind!r}")
+        if self.kind in _TAG_AUTO_KINDS:
+            _check_auto_int_range(self.param_tag, "param_tag", 0, 0xFFFF)
+        elif self.param_tag is not None:
+            raise CprValidationError(f"param_tag is not valid for automation target kind {self.kind!r}")
+        if self.kind == "raw":
+            _check_auto_int_range(self.param_id, "param_id", 0, 0xFFFFFFFF)
+            dp = "" if self.device_path is None else self.device_path
+            if not isinstance(dp, str) or "\x00" in dp or not dp.isascii():
+                raise CprValidationError(f"raw device_path must be an ASCII string without NUL bytes, got {dp!r}")
+            object.__setattr__(self, "device_path", dp)
+        elif self.param_id is not None or self.device_path is not None:
+            raise CprValidationError(f"param_id and device_path are only valid for kind='raw', got kind={self.kind!r}")
+
+    @classmethod
+    def volume(cls) -> CprAutomationTarget:
+        return cls(kind="volume")
+
+    @classmethod
+    def mute(cls) -> CprAutomationTarget:
+        return cls(kind="mute")
+
+    @classmethod
+    def pan(cls) -> CprAutomationTarget:
+        return cls(kind="pan")
+
+    @classmethod
+    def pre_gain(cls) -> CprAutomationTarget:
+        return cls(kind="pre_gain")
+
+    @classmethod
+    def pre_low_cut_on(cls) -> CprAutomationTarget:
+        return cls(kind="pre_low_cut_on")
+
+    @classmethod
+    def send_level(cls, slot_index: int) -> CprAutomationTarget:
+        return cls(kind="send_level", slot_index=slot_index)
+
+    @classmethod
+    def send_on(cls, slot_index: int) -> CprAutomationTarget:
+        return cls(kind="send_on", slot_index=slot_index)
+
+    @classmethod
+    def insert_bypass(cls, slot_index: int) -> CprAutomationTarget:
+        return cls(kind="insert_bypass", slot_index=slot_index)
+
+    @classmethod
+    def insert_param(cls, slot_index: int, param_tag: int) -> CprAutomationTarget:
+        return cls(kind="insert_param", slot_index=slot_index, param_tag=param_tag)
+
+    @classmethod
+    def channel_eq_param(cls, param_tag: int) -> CprAutomationTarget:
+        return cls(kind="channel_eq_param", param_tag=param_tag)
+
+    @classmethod
+    def raw(cls, param_id: int, *, device_path: str = "") -> CprAutomationTarget:
+        return cls(kind="raw", param_id=param_id, device_path=device_path)
+
+
 @dataclass(frozen=True)
 class CprAutomationPoint:
-    """Single automation breakpoint parsed from ``MParamEvent`` v3."""
+    """Single automation breakpoint parsed from ``MParamEvent`` v3 (normalized wire value in ``[0.0, 1.0]``)."""
 
     position_ticks: float
     value: float
+    bezier: CprCurveBezier | None = None
 
 
 @dataclass(frozen=True)
@@ -543,6 +663,20 @@ class CprAutomationLane:
     param_name: str
     read_enabled: bool = False
     points: tuple[CprAutomationPoint, ...] = ()
+    write_enabled: bool = False
+    device_path: str = ""
+    target: CprAutomationTarget | None = None
+    visible: bool = False
+    discrete: bool = False
+    bipolar: bool = False
+    height_px: int = 0
+    height_rows: float = 0.0
+    flags: int = 0
+
+    @property
+    def is_active(self) -> bool:
+        """Return ``True`` if this lane has breakpoints or is explicitly visible (not a dormant stub)."""
+        return bool(self.points) or self.visible
 
 
 @dataclass(frozen=True)
@@ -555,6 +689,7 @@ class CprWindowView:
     vertical_scroll: int | None = None
     zoom_left: float | None = None
     zoom_right: float | None = None
+    zoom_factor: float | None = None
     maximized: bool | None = None
 
 
@@ -586,6 +721,11 @@ class CprTrack:
     is_system: bool = False
     midi_parts: tuple[CprMidiPart, ...] = ()
     automation_lanes: tuple[CprAutomationLane, ...] = ()
+    automation_expanded: bool = False
+    automation_read: bool = False
+    automation_write: bool = False
+    height_px: int = 0
+    height_rows: float = 0.0
 
 
 @dataclass(frozen=True)

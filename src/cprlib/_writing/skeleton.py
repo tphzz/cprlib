@@ -24,7 +24,7 @@ from .blueprints import (
     build_parrange_setup,
     build_ucolorset_property,
     build_version_section,
-    ensure_trailing_sep,
+    normalize_project_paths,
     pack_fattributes_body,
     rec_f64,
     rec_i64,
@@ -233,26 +233,6 @@ def _build_empty_ppool(
     return ppool_hdr + struct.pack(">Q", len(ppool_body)) + ppool_body
 
 
-def _normalize_project_paths(project_name: str, project_dir: str) -> tuple[str, str, str, str]:
-    raw_name = project_name.strip()
-    cpr_name = (Path(raw_name).name if raw_name else "") or "Untitled.cpr"
-    if not cpr_name.casefold().endswith(".cpr"):
-        cpr_name += ".cpr"
-    raw_dir = project_dir.strip()
-    if raw_dir:
-        is_posix = "/" in raw_dir and "\\" not in raw_dir
-        trimmed = raw_dir.rstrip("/\\")
-        if is_posix:
-            parts = trimmed.rsplit("/", 1)
-            folder_name = parts[-1] or "Project"
-            parent_str = (parts[0] or "/") if len(parts) == 2 else "/"
-            return cpr_name, folder_name, ensure_trailing_sep(parent_str), ensure_trailing_sep(trimmed or "/")
-        p = Path(raw_dir)
-        folder_name = p.name or "Project"
-        return cpr_name, folder_name, ensure_trailing_sep(str(p.parent)), ensure_trailing_sep(raw_dir)
-    return cpr_name, "Project", ".\\", ".\\Project\\"
-
-
 @dataclass(frozen=True)
 class _BlankArrangementOpts:
     sample_rate: float
@@ -287,7 +267,7 @@ def _build_blank_arrangement1(opts: _BlankArrangementOpts) -> bytes:
     )
     mroot_props = struct.pack(">I", 2) + build_iuex_property() + build_ucolorset_property(opts.colors)
 
-    cpr_name, folder_name, parent_sep, proj_sep = _normalize_project_paths(opts.project_name, opts.project_dir)
+    cpr_name, folder_name, parent_sep, proj_sep = normalize_project_paths(opts.project_name, opts.project_dir)
     dir_fn_off = tl_off + len(tl_obj) + len(mroot_props) + 6
     fp_part = struct.pack(">Q", 0xFFFFFFFFFFFFFFFE) + encode_ascii_name("FPath") + struct.pack(">H", 0)
     fnp_part = struct.pack(">Q", 0xFFFFFFFFFFFFFFFF) + encode_ascii_name("FNPath") + struct.pack(">H", 0)
@@ -380,8 +360,8 @@ def create_blank_cpr_bytes(
         ("Arrangement1", "PArrangement", arr1),
         ("ComputerGuid", "CmString", build_computer_guid_section()),
         ("Devices", "FAttributes", build_minimal_devices_section(link_groups=link_groups, master_channel=master_channel)),
-        ("WindowLayouts", "UWindowLayout", build_minimal_window_layouts_section(maximized=maximized)),
-        ("ProjectLayouts", "FAttributes", build_minimal_project_layouts_section(maximized=maximized)),
+        ("WindowLayouts", "UWindowLayout", build_minimal_window_layouts_section(maximized=maximized, track_lists=((1, 20),))),
+        ("ProjectLayouts", "FAttributes", build_minimal_project_layouts_section(maximized=maximized, track_lists=((1, 20),))),
         (
             "Metadata",
             "StMedia::PAttributes",

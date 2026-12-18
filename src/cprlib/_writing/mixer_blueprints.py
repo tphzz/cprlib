@@ -11,7 +11,13 @@ from typing import Literal
 from .._core.codec import encode_ascii_name
 from .._core.format_tables import PAN_LAW_AUDIO_COMPONENT_MAP
 from .._core.models import CprRecord, CprValidationError
-from .._core.units import CPR_VOLUME_UNITY_RAW, db_to_pre_gain_raw, pan_to_panner_blob
+from .._core.units import (
+    CPR_TRACK_HEIGHT_DEFAULT_PX,
+    CPR_VOLUME_UNITY_RAW,
+    db_to_pre_gain_raw,
+    pan_to_panner_blob,
+)
+from .automation import ResolvedAutomationLane
 from .blueprint_helpers import (
     I64_MAX as _I64_MAX,
     rec_blob as _rblob,
@@ -65,6 +71,7 @@ class InsertBlueprint:
     audio_component: bytes = b""
     edit_controller: bytes = b""
     instance_index: int = 0
+    bypass_tag: int | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +118,11 @@ class DeviceTrackBlueprint:
     inserts: tuple[InsertBlueprint, ...] = ()
     sends: tuple[SendBlueprint, ...] = ()
     selected: bool = False
+    automation_lanes: tuple[ResolvedAutomationLane, ...] = ()
+    automation_expanded: bool = False
+    automation_root_read: bool = False
+    automation_root_write: bool = False
+    height_px: int = CPR_TRACK_HEIGHT_DEFAULT_PX
 
 
 def _arr_pair(ch_tuple: tuple[int, ...]) -> tuple[CprRecord, CprRecord]:
@@ -227,27 +239,29 @@ def _build_insert_slot_group(
         if ins.output_arrangements
         else (ch_spk,) * ins.audio_output_count
     )
-    plugin_obj = _robj(
-        "Plugin",
-        (
-            _robj("Plugin UID", (_rstr("GUID", guid),)),
-            _rstr("Plugin Name", ins.plugin_name.strip()),
-            _ri64("Audio Input Count", ins.audio_input_count),
-            _rrec_arr("Audio Input Arrangement", tuple((_ri64_arr("Type", a),) for a in in_arrs)),
-            _ri64("Audio Output Count", ins.audio_output_count),
-            _rrec_arr("Audio Output Arrangement", tuple((_ri64_arr("Type", a),) for a in out_arrs)),
-            _ri64("Event Input Count", 0),
-            _ri64("Event Output Count", 0),
-            _rblob("audioComponent", ins.audio_component),
-            _rblob("editController", ins.edit_controller),
-            _ri64("Version", 1),
-            _ri64("Editor Size Count", 0),
-            _ri64("Active", 1 if ins.active else 0),
-            _rstr("IDString", f"{guid}-{inst_idx}", bom=False),
-            _rstr("Bay Program", ""),
-            _ri64("RuntimeID", plugin_rid),
-        ),
-    )
+    plugin_children: list[CprRecord] = [
+        _robj("Plugin UID", (_rstr("GUID", guid),)),
+        _rstr("Plugin Name", ins.plugin_name.strip()),
+        _ri64("Audio Input Count", ins.audio_input_count),
+        _rrec_arr("Audio Input Arrangement", tuple((_ri64_arr("Type", a),) for a in in_arrs)),
+        _ri64("Audio Output Count", ins.audio_output_count),
+        _rrec_arr("Audio Output Arrangement", tuple((_ri64_arr("Type", a),) for a in out_arrs)),
+        _ri64("Event Input Count", 0),
+        _ri64("Event Output Count", 0),
+        _rblob("audioComponent", ins.audio_component),
+        _rblob("editController", ins.edit_controller),
+        _ri64("Version", 1),
+        _ri64("Editor Size Count", 0),
+        _ri64("Active", 1 if ins.active else 0),
+        _rstr("IDString", f"{guid}-{inst_idx}", bom=False),
+        _rstr("Bay Program", ""),
+    ]
+    if ins.bypass_tag is not None:
+        if isinstance(ins.bypass_tag, bool) or not isinstance(ins.bypass_tag, int) or not (0 <= ins.bypass_tag <= 0xFFFFFFFF):
+            raise CprValidationError(f"Insert bypass_tag must be an int in [0, 0xFFFFFFFF], got {ins.bypass_tag!r}")
+        plugin_children.append(_ri64("BypassTag", ins.bypass_tag))
+    plugin_children.append(_ri64("RuntimeID", plugin_rid))
+    plugin_obj = _robj("Plugin", tuple(plugin_children))
     return (
         _ri64("RuntimeID", slot_rid),
         _rstr("Plugin isA", "VstCtrlInternalEffect", bom=False),
@@ -428,6 +442,8 @@ def _validate_device_track(spec: DeviceTrackBlueprint) -> tuple[float, float, in
         if not isinstance(flag, bool):
             raise CprValidationError(f"Device track {lbl} must be bool, got {flag!r}")
     _validate_nonneg_i64(spec.runtime_id, "runtime_id")
+    if isinstance(spec.height_px, bool) or not isinstance(spec.height_px, int) or not (1 <= spec.height_px <= 0xFFFFFFFF):
+        raise CprValidationError(f"Device track {spec.name!r} height_px must be an int in [1, 0xFFFFFFFF], got {spec.height_px!r}")
     if spec.color_index is not None:
         _validate_nonneg_i64(spec.color_index, "color_index")
     for raw_grp, lbl in ((spec.vca_group, "vca_group"), (spec.vca_controls_group, "vca_controls_group")):

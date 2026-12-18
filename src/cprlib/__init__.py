@@ -20,17 +20,24 @@ Companion namespaces:
 
 from __future__ import annotations
 
+from ._core.automation import (
+    CprAutomationLaneSpec,
+    decode_automation_value,
+    encode_automation_value,
+)
 from ._core.models import (
     CprAppVersion,
     CprAudioEvent,
     CprAutomationLane,
     CprAutomationPoint,
+    CprAutomationTarget,
     CprByteRangeDiff,
     CprChannel,
     CprChannelEq,
     CprColorEntry,
     CprContainerCheckResult,
     CprCorruptFileError,
+    CprCurveBezier,
     CprDirectRouting,
     CprDirectRoutingSlot,
     CprEqBand,
@@ -74,13 +81,16 @@ from ._core.units import (
     db_to_linear_gain,
     db_to_pre_gain_raw,
     db_to_raw_volume,
+    height_px_to_track_rows,
     linear_gain_to_db,
     pan_to_panner_blob,
     panner_blob_to_pan,
     pre_gain_raw_to_db,
     raw_volume_to_db,
     seconds_to_ticks,
+    snap_track_height_px,
     ticks_to_seconds,
+    track_rows_to_height_px,
 )
 from ._parsing.graph_export import build_routing_graph, export_routing_json, export_routing_mermaid
 from ._parsing.plugins import (
@@ -92,12 +102,18 @@ from ._parsing.plugins import (
 from ._parsing.queries import (
     build_folder_tree,
     channel_for_track,
+    find_automation_lane,
     is_track_audible,
     iter_tracks,
     relink_check,
     unused_audio_files,
     used_audio_files,
     vcas_for_track,
+)
+from ._patching.automation import (
+    clear_automation_lane,
+    patch_automation,
+    patch_automation_state,
 )
 from ._patching.document import CprBuffer
 from ._patching.events import patch_event_gain, patch_event_mute, patch_event_volume_curve
@@ -118,10 +134,10 @@ from ._patching.plugins import (
     patch_insert_param,
 )
 from ._patching.prune import prune_empty_folders, remove_tracks
-from ._patching.settings import patch_session_settings
+from ._patching.settings import patch_project_paths, patch_session_settings
 from ._patching.tracks import deselect_all_tracks, patch_track_color
 from ._parsing.container import verify_cpr_container
-from ._patching.window_view import set_window_view
+from ._patching.window_view import patch_folder_height, patch_track_height, set_window_view
 from ._version import __version__
 from ._writing.media import write_placeholder_wav
 from ._writing.skeleton import create_blank_cpr_bytes
@@ -152,7 +168,9 @@ __all__ = [
     "CprAppVersion",
     "CprAudioEvent",
     "CprAutomationLane",
+    "CprAutomationLaneSpec",
     "CprAutomationPoint",
+    "CprAutomationTarget",
     "CprBuffer",
     "CprBusBuilder",
     "CprByteRangeDiff",
@@ -161,6 +179,7 @@ __all__ = [
     "CprColorEntry",
     "CprContainerCheckResult",
     "CprCorruptFileError",
+    "CprCurveBezier",
     "CprDirectRouting",
     "CprDirectRoutingSlot",
     "CprEqBand",
@@ -223,23 +242,30 @@ __all__ = [
     "build_offline_cpr_bytes",
     "build_routing_graph",
     "channel_for_track",
+    "clear_automation_lane",
     "create_blank_cpr_bytes",
     "db_to_linear_gain",
     "db_to_pre_gain_raw",
     "db_to_raw_volume",
+    "decode_automation_value",
     "decode_insert_state",
     "deselect_all_tracks",
     "diff_cpr_bytes",
     "diff_cpr_records",
     "diff_cpr_sessions",
+    "encode_automation_value",
     "export_routing_json",
     "export_routing_mermaid",
+    "find_automation_lane",
+    "height_px_to_track_rows",
     "insert_state_hash",
     "is_track_audible",
     "iter_tracks",
     "linear_gain_to_db",
     "pan_to_panner_blob",
     "panner_blob_to_pan",
+    "patch_automation",
+    "patch_automation_state",
     "patch_channel_direct_routing",
     "patch_channel_pan",
     "patch_channel_phase",
@@ -251,11 +277,14 @@ __all__ = [
     "patch_event_gain",
     "patch_event_mute",
     "patch_event_volume_curve",
+    "patch_folder_height",
     "patch_insert_active",
     "patch_insert_folder_bypass",
     "patch_insert_param",
+    "patch_project_paths",
     "patch_session_settings",
     "patch_track_color",
+    "patch_track_height",
     "pre_gain_raw_to_db",
     "prune_empty_folders",
     "raw_volume_to_db",
@@ -264,7 +293,9 @@ __all__ = [
     "remove_tracks",
     "seconds_to_ticks",
     "set_window_view",
+    "snap_track_height_px",
     "ticks_to_seconds",
+    "track_rows_to_height_px",
     "unregister_plugin_decoder",
     "unused_audio_files",
     "used_audio_files",

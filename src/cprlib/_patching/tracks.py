@@ -39,7 +39,7 @@ def load_verified_structure(
     return header, tracks, folders
 
 
-def _resolve_target_span(
+def resolve_target_track_span(
     spans: tuple[ArchiveTrackSpan, ...],
     track_name: str,
     track_index: int | None,
@@ -107,7 +107,7 @@ def patch_track_color(
     if color_index >= len(palette):
         raise CprValidationError(f"color_index {color_index} out of palette range (0..{len(palette) - 1})")
 
-    target = _resolve_target_span(spans, track_name, track_index)
+    target = resolve_target_track_span(spans, track_name, track_index)
     off = target.braf_value_abs_offset
     if off is None:
         raise CprValidationError(

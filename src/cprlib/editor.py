@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import os
 from pathlib import Path
 from typing import Literal
 
+from ._core.automation import CprAutomationLaneSpec
 from ._core.io import atomic_write_bytes, read_bytes_file
 from ._core.models import (
+    CprAutomationTarget,
     CprCorruptFileError,
     CprPruneResult,
     CprUnsupportedVersionError,
+    CprValidationError,
     CprVolumeCurvePoint,
 )
+from ._core.units import CPR_TRACK_HEIGHT_DEFAULT_PX, resolve_height_px
 from ._parsing.container import parse_cpr_container, verify_cpr_container
+from ._patching.automation import (
+    clear_automation_lane,
+    patch_automation,
+    patch_automation_state,
+)
 from ._patching.events import patch_event_gain, patch_event_mute, patch_event_volume_curve
 from ._patching.mixer import (
     ChannelMixerPatch,
@@ -32,9 +42,9 @@ from ._patching.plugins import (
     patch_insert_param,
 )
 from ._patching.prune import prune_empty_folders, remove_tracks
-from ._patching.settings import patch_session_settings
+from ._patching.settings import patch_session_settings, sync_project_paths_if_present
 from ._patching.tracks import deselect_all_tracks, patch_track_color
-from ._patching.window_view import set_window_view
+from ._patching.window_view import patch_folder_height, patch_track_height, set_window_view
 from .writer import (
     OfflineAudioTrackRequest,
     OfflineCprWriteRequest,
@@ -114,18 +124,22 @@ class CprSessionEditor:
 
     def set_window_view(
         self,
-        view: Literal["project", "mixer"] = "project",
+        view: Literal["project", "mixer"] | None = "project",
         *,
         vertical_scroll: int | None = 0,
         zoom_left: float | None = 0.0,
+        zoom_right: float | None = None,
+        zoom_factor: float | None = None,
         deselect_tracks: bool = False,
     ) -> CprSessionEditor:
-        """Set the active opening window (Project or MixConsole), vertical scroll, and timeline left zoom."""
+        """Set the active opening window (Project, MixConsole, or ``None`` to keep current), vertical scroll, and timeline zoom."""
         self._data = set_window_view(
             self._data,
             view=view,
             vertical_scroll=vertical_scroll,
             zoom_left=zoom_left,
+            zoom_right=zoom_right,
+            zoom_factor=zoom_factor,
             deselect_tracks=deselect_tracks,
         )
         return self
@@ -144,6 +158,31 @@ class CprSessionEditor:
     ) -> CprSessionEditor:
         """Patch a track's palette color index (``braF``)."""
         self._data = patch_track_color(self._data, track_name, color_index, track_index=track_index)
+        return self
+
+    def set_track_height(
+        self,
+        track_name: str,
+        *,
+        height_rows: float | int | None = None,
+        height_px: int | None = None,
+        track_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Patch a track's vertical height (``height_rows`` in ``0.5`` or whole ``>= 1``, or ``height_px``)."""
+        self._data = patch_track_height(
+            self._data, track_name, height_rows=height_rows, height_px=height_px, track_index=track_index
+        )
+        return self
+
+    def set_folder_height(
+        self,
+        folder_selector: str,
+        *,
+        height_rows: float | int | None = None,
+        height_px: int | None = None,
+    ) -> CprSessionEditor:
+        """Patch a user folder track's vertical height (``height_rows`` in ``0.5`` or whole ``>= 1``, or ``height_px``)."""
+        self._data = patch_folder_height(self._data, folder_selector, height_rows=height_rows, height_px=height_px)
         return self
 
     def patch_channels_mixer(self, patches: Sequence[ChannelMixerPatch]) -> CprSessionEditor:
@@ -337,6 +376,57 @@ class CprSessionEditor:
         self._data = patch_event_volume_curve(self._data, track_name, event_index, points, track_index=track_index)
         return self
 
+    def set_automation(
+        self,
+        track_name: str,
+        lanes: CprAutomationLaneSpec | Sequence[CprAutomationLaneSpec],
+        *,
+        expanded: bool | None = None,
+        track_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Create or replace one or more track automation lanes in a single ``ARCH`` relocation pass."""
+        self._data = patch_automation(self._data, track_name, lanes, expanded=expanded, track_index=track_index)
+        return self
+
+    def clear_automation_lane(
+        self,
+        track_name: str,
+        target: CprAutomationTarget,
+        *,
+        track_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Clear breakpoints, hide lane, and prune its layout row (Cubase Remove Parameter)."""
+        self._data = clear_automation_lane(self._data, track_name, target, track_index=track_index)
+        return self
+
+    def set_automation_state(
+        self,
+        track_name: str,
+        *,
+        read_enabled: bool | None = None,
+        write_enabled: bool | None = None,
+        expanded: bool | None = None,
+        target: CprAutomationTarget | None = None,
+        visible: bool | None = None,
+        height_rows: float | int | None = None,
+        height_px: int | None = None,
+        track_index: int | None = None,
+    ) -> CprSessionEditor:
+        """Update track-wide or per-lane automation Read/Write, expansion, visibility, or height in-place."""
+        self._data = patch_automation_state(
+            self._data,
+            track_name,
+            read_enabled=read_enabled,
+            write_enabled=write_enabled,
+            expanded=expanded,
+            target=target,
+            visible=visible,
+            height_rows=height_rows,
+            height_px=height_px,
+            track_index=track_index,
+        )
+        return self
+
     def add_folder(
         self,
         name: str,
@@ -344,11 +434,26 @@ class CprSessionEditor:
         parent_folder: str | None = None,
         color_index: int | None = None,
         expanded: bool = True,
+        height_rows: float | int | None = None,
+        height_px: int | None = None,
     ) -> CprSessionEditor:
         """Insert a new user Folder Track with full 64-bit ``ARCH`` relocation."""
+        try:
+            resolved_h = resolve_height_px(height_rows=height_rows, height_px=height_px, default_px=CPR_TRACK_HEIGHT_DEFAULT_PX)
+        except ValueError as exc:
+            raise CprValidationError(str(exc)) from exc
+        assert resolved_h is not None
         req = OfflineCprWriteRequest(
             template_bytes=self._data,
-            folders=(OfflineFolderRequest(name=name, parent_folder=parent_folder, color_index=color_index, expanded=expanded),),
+            folders=(
+                OfflineFolderRequest(
+                    name=name,
+                    parent_folder=parent_folder,
+                    color_index=color_index,
+                    expanded=expanded,
+                    height_px=resolved_h,
+                ),
+            ),
             initial_view=None,
             deselect_tracks=False,
         )
@@ -441,8 +546,14 @@ class CprSessionEditor:
         """Return the current edited ``.cpr`` byte buffer."""
         return self._data
 
-    def save(self, output_path: Path | str) -> Path:
-        """Atomically write the edited ``.cpr`` project to *output_path*."""
+    def save(self, output_path: Path | str, *, update_project_path: bool = True) -> Path:
+        """Atomically write the edited ``.cpr`` project to *output_path* (updating project ``FNPath`` records by default)."""
+        if not isinstance(update_project_path, bool):
+            raise CprValidationError(f"update_project_path must be bool, got {update_project_path!r}")
         target = Path(output_path)
-        atomic_write_bytes(target, self._data)
+        payload = self._data
+        if update_project_path:
+            logical = Path(os.path.abspath(output_path))
+            payload = sync_project_paths_if_present(payload, project_dir=str(logical.parent), project_name=logical.name)
+        atomic_write_bytes(target, payload)
         return target

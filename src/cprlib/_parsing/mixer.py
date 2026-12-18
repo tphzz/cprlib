@@ -29,6 +29,7 @@ from .._core.models import (
     CprRecord,
     CprSend,
 )
+from .._core.plugin_codecs import VST3_UID_CHANNEL_EQ
 from .._core.units import db_to_linear_gain, panner_blob_to_pan, pre_gain_raw_to_db, raw_volume_to_db
 from .container import find_arch_section
 from .plugins import (
@@ -96,10 +97,33 @@ def _parse_pan(byname: dict[str, CprRecord]) -> tuple[float | None, float | None
     return panner_blob_to_pan(blob) or (None, None, None)
 
 
+def _extract_strip_eq_id_string(byname: dict[str, CprRecord]) -> str | None:
+    strip_obj = child_object(byname.get("StripFolder"))
+    if strip_obj is None:
+        return None
+    slot_rec = find_child(strip_obj, "Slot")
+    if (
+        slot_rec is None
+        or slot_rec.type_code != REC_TYPE_CONTAINER
+        or slot_rec.subtype_code != REC_SUBTYPE_RECORD_ARRAY
+    ):
+        return None
+    for group in slot_rec.value:
+        plug_obj = child_object(find_child(group, "Plugin"))
+        if plug_obj is None:
+            continue
+        if _extract_plugin_uid(plug_obj) == VST3_UID_CHANNEL_EQ:
+            id_str = child_string(find_child(plug_obj, "IDString"))
+            if id_str:
+                return id_str
+    return None
+
+
 def _parse_eq(byname: dict[str, CprRecord]) -> CprChannelEq | None:
     eq_obj = child_object(byname.get("EQ"))
+    eq_id_string = _extract_strip_eq_id_string(byname)
     if eq_obj is None:
-        return None
+        return CprChannelEq(id_string=eq_id_string) if eq_id_string is not None else None
     bypass_rec = find_child(eq_obj, "Bypass")
     bypass = bool(bypass_rec.value) if bypass_rec is not None else False
     band_rec = find_child(eq_obj, "Band")
@@ -121,7 +145,7 @@ def _parse_eq(byname: dict[str, CprRecord]) -> CprChannelEq | None:
                     q_raw=_finite_float(by_k.get("Q")),
                 )
             )
-    return CprChannelEq(bypass=bypass, bands=tuple(bands))
+    return CprChannelEq(bypass=bypass, bands=tuple(bands), id_string=eq_id_string)
 
 
 def _parse_send_level_db(vol_obj: tuple[CprRecord, ...] | None, level_raw: float | None) -> float | None:

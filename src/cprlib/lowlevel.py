@@ -19,6 +19,7 @@ from ._core.models import (
     CprAppVersion,
     CprColorEntry,
     CprContainerCheckResult,
+    CprCurveBezier,
     CprDirectRouting,
     CprDirectRoutingSlot,
     CprFolderNode,
@@ -56,6 +57,7 @@ from ._parsing.archive_events import (
 from ._parsing.archive_timeline import (
     extract_archive_midi_and_automation,
     extract_archive_timeline,
+    extract_archive_track_automation_states,
 )
 from ._parsing.arrangement import (
     detect_bpm,
@@ -113,7 +115,7 @@ from ._parsing.window_view import (
 )
 from ._patching.document import CprBuffer, replace_section_payload
 from ._patching.mixer import clear_dangling_bus_refs, patch_devices_channel_links, remove_devices_channel_links
-from ._patching.window_view import prune_layout_track_ids
+from ._patching.window_view import patch_layout_track_heights, prune_layout_track_ids
 from ._writing.archive import (
     ArchObjectSpan,
     ArchRefIndex,
@@ -152,6 +154,7 @@ from ._writing.blueprints import (
     build_minimal_project_layouts_section,
     build_minimal_window_layouts_section,
     build_parrange_setup,
+    build_track_lists_record,
     build_ucolorset_property,
     build_version_section,
     build_volume_curve_node,
@@ -196,6 +199,7 @@ __all__ = [
     "CprBuffer",
     "CprColorEntry",
     "CprContainerCheckResult",
+    "CprCurveBezier",
     "CprDirectRouting",
     "CprDirectRoutingSlot",
     "CprFolderNode",
@@ -246,6 +250,7 @@ __all__ = [
     "build_parrange_setup",
     "build_routing_graph",
     "build_send_folder_record",
+    "build_track_lists_record",
     "build_ucolorset_property",
     "build_version_section",
     "build_volume_curve_node",
@@ -279,6 +284,7 @@ __all__ = [
     "extract_archive_midi_and_automation",
     "extract_archive_pool_and_events",
     "extract_archive_timeline",
+    "extract_archive_track_automation_states",
     "extract_archive_tracks",
     "extract_arrangement",
     "extract_channel_insert_blob",
@@ -309,6 +315,7 @@ __all__ = [
     "parse_record",
     "parse_record_sequence",
     "patch_devices_channel_links",
+    "patch_layout_track_heights",
     "patch_steinberg_param_table_bytes",
     "promote_inline_class",
     "prune_layout_track_ids",

@@ -6,7 +6,7 @@ import math
 import re
 import struct
 
-from .._core.archive_codec import build_archive_class_table, iter_archive_class_instances
+from .._core.archive_codec import build_archive_class_table, iter_archive_class_instances, read_arch_bom_str
 from .._core.codec import (
     BinaryReader,
     REC_SUBTYPE_INSTANCE,
@@ -19,6 +19,7 @@ from .._core.format_tables import PAN_LAW_AUDIO_COMPONENT_MAP
 from .._core.models import (
     CprCorruptFileError,
     CprHeaderInfo,
+    CprNotFoundError,
     CprRecord,
     CprUnsupportedVersionError,
     CprValidationError,
@@ -28,6 +29,8 @@ from .._parsing.container import find_arch_section, parse_cpr_container, verify_
 from .._parsing.mixer import iter_channel_record_blocks
 from .._parsing.records import child_object, find_child, parse_record
 from .._parsing.settings import locate_arrange_setup
+from .._writing.archive import ArchRelocationOp, collect_archive_objects, splice_arrangement_bytes
+from .._writing.blueprints import build_fnpath_payload, normalize_project_paths
 from .._writing.records import serialize_record
 from .document import replace_section_payload
 
@@ -334,3 +337,80 @@ def patch_session_settings(
     if not check.ok:
         raise CprCorruptFileError(f"Patched .cpr failed container verification: {'; '.join(check.errors)}")
     return patched
+
+
+def _patch_project_paths_impl(data: bytes, *, project_dir: str, project_name: str, strict: bool) -> bytes:
+    if not isinstance(project_dir, str) or not project_dir.strip():
+        raise CprValidationError(f"project_dir must be a non-empty string, got {project_dir!r}")
+    if not isinstance(project_name, str):
+        raise CprValidationError(f"project_name must be a string, got {project_name!r}")
+    header = parse_cpr_container(data, allow_legacy=not strict)
+    if not header.is_64bit:
+        if strict:
+            raise CprUnsupportedVersionError("patch_project_paths requires a 64-bit RIF2 Cubase 12+ project")
+        return data
+    arr_sec = find_arch_section(header, "Arrangement1")
+    if arr_sec is None:
+        if strict:
+            raise CprNotFoundError("Cannot patch project paths: Arrangement1 ARCH section not found")
+        return data
+    arr_idx = header.sections.index(arr_sec)
+    arr = data[arr_sec.payload_offset : arr_sec.end_offset]
+    _ct, objs = collect_archive_objects(arr)
+    ppool = next((sp for sp in objs.values() if sp.class_name == "PPool"), None)
+    if ppool is None:
+        if strict:
+            raise CprNotFoundError("Cannot patch project paths: Arrangement1 is missing PPool")
+        return data
+    dir_fn = next((sp for sp in objs.values() if sp.class_name == "FNPath" and sp.end_offset == ppool.header_offset), None)
+    cpr_fn = next(
+        (
+            sp
+            for sp in objs.values()
+            if sp.class_name == "FNPath"
+            and ppool.payload_offset <= sp.header_offset < ppool.end_offset
+            and b"NDPR" in arr[sp.payload_offset : sp.end_offset]
+        ),
+        None,
+    )
+    if dir_fn is None and cpr_fn is None:
+        if strict:
+            raise CprNotFoundError("Cannot patch project paths: no project FNPath objects found around PPool")
+        return data
+    eff_name = project_name.strip()
+    if not eff_name and cpr_fn is not None:
+        existing_name, _ = read_arch_bom_str(arr, cpr_fn.payload_offset, cpr_fn.end_offset)
+        eff_name = existing_name or ""
+    cpr_name, folder_name, parent_sep, proj_sep = normalize_project_paths(eff_name, project_dir)
+    changed = False
+    if cpr_fn is not None:
+        new_cpr = build_fnpath_payload(cpr_name, proj_sep, kind="cpr")
+        if arr[cpr_fn.payload_offset : cpr_fn.end_offset] != new_cpr:
+            arr = splice_arrangement_bytes(
+                arr, ArchRelocationOp(cpr_fn.payload_offset, cpr_fn.end_offset, new_cpr, target_container_ref=cpr_fn.obj_ref)
+            )
+            changed = True
+    if dir_fn is not None:
+        new_dir = build_fnpath_payload(folder_name, parent_sep, kind="dir")
+        if arr[dir_fn.payload_offset : dir_fn.end_offset] != new_dir:
+            arr = splice_arrangement_bytes(
+                arr, ArchRelocationOp(dir_fn.payload_offset, dir_fn.end_offset, new_dir, target_container_ref=dir_fn.obj_ref)
+            )
+            changed = True
+    if not changed:
+        return data
+    patched = replace_section_payload(data, arr_idx, arr)
+    check = verify_cpr_container(patched, allow_legacy=False)
+    if not check.ok:
+        raise CprCorruptFileError(f"Patched .cpr failed container verification: {'; '.join(check.errors)}")
+    return patched
+
+
+def patch_project_paths(data: bytes, *, project_dir: str, project_name: str = "") -> bytes:
+    """Update the ``Arrangement1`` project-folder and ``PPool`` ``.cpr`` ``FNPath`` records to match *project_dir*."""
+    return _patch_project_paths_impl(data, project_dir=project_dir, project_name=project_name, strict=True)
+
+
+def sync_project_paths_if_present(data: bytes, *, project_dir: str, project_name: str = "") -> bytes:
+    """Update project ``FNPath`` records when ``PPool`` is present; no-op cleanly on minimal synthetic files."""
+    return _patch_project_paths_impl(data, project_dir=project_dir, project_name=project_name, strict=False)

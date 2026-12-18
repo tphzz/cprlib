@@ -25,6 +25,7 @@ LAYER_RANK: dict[str, int] = {
     "_core.format_tables": 1,
     "_core.plugin_codecs": 1,
     "_core.archive_codec": 1,
+    "_core.automation": 1,
     "_core.units": 1,
     # L2R (rank 2): Read-only container, record AST, mixer, arrangement, queries, parser
     "_parsing.__init__": 2,
@@ -50,11 +51,13 @@ LAYER_RANK: dict[str, int] = {
     "_writing.container": 3,
     "_writing.archive": 3,
     "_writing.archive_delete": 3,
+    "_writing.automation": 3,
     "_writing.mixer_blueprints": 3,
     "_writing.blueprints": 3,
     "_writing.skeleton": 3,
     # L3 (rank 4): Validated buffer & patchers
     "_patching.__init__": 4,
+    "_patching.automation": 4,
     "_patching.document": 4,
     "_patching.events": 4,
     "_patching.mixer": 4,
@@ -248,7 +251,7 @@ def test_all_exports_sorted_and_resolvable() -> None:
 
     assert cprlib.CprBuffer is cprlib.lowlevel.CprBuffer
     assert cprlib.verify_cpr_container is cprlib.lowlevel.verify_cpr_container
-    assert cprlib.__version__ == "0.3.0"
+    assert cprlib.__version__ == "0.4.0"
 
 
 def test_cprlib_function_size_and_parameter_limits() -> None:

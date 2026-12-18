@@ -12,9 +12,20 @@ CPR_VOLUME_MID_SLOPE: float = 14336.0
 CPR_VOLUME_MID_OFFSET: float = 11520.0
 CPR_VOLUME_BOOST_SLOPE: float = 6912.0
 CPR_VOLUME_MAX_DB: float = 12.0
+CPR_AUTOMATION_VOLUME_SCALE: float = 32767.0
+CPR_AUTOMATION_VOLUME_MAX_DB: float = 6.02
 CPR_EQ_DEFAULT_Q_RAW: float = 0.09174
 CPR_PRE_GAIN_CENTER_RAW: float = 16383.5
 CPR_PRE_GAIN_MAX_DB: float = 20.0 * math.log10(256.0)
+CPR_PRE_GAIN_AUTO_MAX_DB: float = 48.0
+CPR_TRACK_HEIGHT_MIN_PX: int = 14
+CPR_TRACK_HEIGHT_BASE_PX: int = 2
+CPR_TRACK_HEIGHT_ROW_STEP_PX: int = 22
+CPR_TRACK_HEIGHT_DEFAULT_PX: int = 46
+CPR_TRACK_HEIGHT_DEFAULT_ROWS: float = 2.0
+CPR_AUTOMATION_LANE_DEFAULT_ROWS: float = 4.0
+_TRACK_HEIGHT_U32_MAX: int = 0xFFFFFFFF
+_TRACK_HEIGHT_MAX_ROWS: int = (_TRACK_HEIGHT_U32_MAX - CPR_TRACK_HEIGHT_BASE_PX) // CPR_TRACK_HEIGHT_ROW_STEP_PX
 
 
 def ticks_to_seconds(ticks: float, bpm: float) -> float:
@@ -157,3 +168,70 @@ def pan_to_panner_blob(pan: float, *, template_blob: bytes | None = None) -> byt
     if template_blob is not None:
         return struct.pack("<f", norm) + template_blob[4:]
     return struct.pack("<ff", norm, 0.5)
+
+
+def track_rows_to_height_px(rows: float | int) -> int:
+    """Convert Cubase track/folder/lane row count (``0.5`` or whole ``>= 1``) to exact pixels.
+
+    Cubase snaps vertical track, folder, and automation lane heights to ``14 px`` at the minimum
+    half-row (``0.5``) and ``2 + 22 * rows`` px for whole-row counts (``1 -> 24``, ``2 -> 46``,
+    ``3 -> 68``, ``4 -> 90``, ``6 -> 134``, ``9 -> 200``).
+    """
+    if isinstance(rows, bool) or not isinstance(rows, (int, float)):
+        raise ValueError(f"Track height rows must be 0.5 or a positive whole number, got {rows!r}")
+    if isinstance(rows, int):
+        if rows < 1:
+            raise ValueError(f"Track height rows must be 0.5 or a positive whole number (1, 2, 3, ...), got {rows!r}")
+        if rows > _TRACK_HEIGHT_MAX_ROWS:
+            raise ValueError(f"Track height rows exceeds uint32 pixel range: {rows!r}")
+        return CPR_TRACK_HEIGHT_BASE_PX + CPR_TRACK_HEIGHT_ROW_STEP_PX * rows
+    if not math.isfinite(rows):
+        raise ValueError(f"Track height rows must be finite, got {rows!r}")
+    if math.isclose(rows, 0.5, rel_tol=0.0, abs_tol=1e-9):
+        return CPR_TRACK_HEIGHT_MIN_PX
+    rounded = round(rows)
+    if rounded < 1 or not math.isclose(rows, float(rounded), rel_tol=0.0, abs_tol=1e-9):
+        raise ValueError(f"Track height rows must be 0.5 or a positive whole number (1, 2, 3, ...), got {rows!r}")
+    if rounded > _TRACK_HEIGHT_MAX_ROWS:
+        raise ValueError(f"Track height rows exceeds uint32 pixel range: {rows!r}")
+    return CPR_TRACK_HEIGHT_BASE_PX + CPR_TRACK_HEIGHT_ROW_STEP_PX * int(rounded)
+
+
+def height_px_to_track_rows(height_px: int) -> float:
+    """Convert a Cubase pixel height to its snapped row count (``0.0`` when ``0``, ``0.5`` at min, else whole rows)."""
+    if isinstance(height_px, bool) or not isinstance(height_px, int) or not (0 <= height_px <= _TRACK_HEIGHT_U32_MAX):
+        raise ValueError(f"height_px must be an integer in [0, {_TRACK_HEIGHT_U32_MAX}], got {height_px!r}")
+    if height_px == 0:
+        return 0.0
+    if height_px <= 18:
+        return 0.5
+    return float(max(1, round((height_px - CPR_TRACK_HEIGHT_BASE_PX) / CPR_TRACK_HEIGHT_ROW_STEP_PX)))
+
+
+def snap_track_height_px(height_px: int) -> int:
+    """Snap a non-negative pixel height to Cubase's exact row-height grid (``0``, ``14``, ``24``, ``46``, ``68``, ...)."""
+    if isinstance(height_px, bool) or not isinstance(height_px, int) or not (0 <= height_px <= _TRACK_HEIGHT_U32_MAX):
+        raise ValueError(f"height_px must be an integer in [0, {_TRACK_HEIGHT_U32_MAX}], got {height_px!r}")
+    if height_px == 0:
+        return 0
+    return track_rows_to_height_px(height_px_to_track_rows(height_px))
+
+
+def resolve_height_px(
+    *,
+    height_rows: float | int | None = None,
+    height_px: int | None = None,
+    default_px: int | None = CPR_TRACK_HEIGHT_DEFAULT_PX,
+    allow_zero: bool = False,
+) -> int | None:
+    """Validate mutually exclusive *height_rows* / *height_px* inputs and return exact pixel height."""
+    if height_rows is not None and height_px is not None:
+        raise ValueError("Pass either height_rows or height_px, not both")
+    if height_rows is not None:
+        return track_rows_to_height_px(height_rows)
+    if height_px is not None:
+        lo = 0 if allow_zero else 1
+        if isinstance(height_px, bool) or not isinstance(height_px, int) or not (lo <= height_px <= _TRACK_HEIGHT_U32_MAX):
+            raise ValueError(f"height_px must be an int in [{lo}, {_TRACK_HEIGHT_U32_MAX}], got {height_px!r}")
+        return height_px
+    return default_px

@@ -24,6 +24,7 @@ from .._core.models import (
     CprPoolClip,
     CprTrack,
 )
+from .._core.units import height_px_to_track_rows
 from .arrangement import detect_event_classref, parse_track_events
 from .container import find_arch_section
 
@@ -52,6 +53,10 @@ class ArchiveFolderSpan:
     group_track_ref: int | None = None
     abs_header_offset: int | None = None
     parent_count_abs_offset: int | None = None
+    height_px: int = 0
+    height_abs_offset: int | None = None
+    expanded: bool = True
+    fixed_height_px: int | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +74,8 @@ class ArchiveTrackSpan:
     braf_value_abs_offset: int | None
     abs_header_offset: int | None = None
     parent_count_abs_offset: int | None = None
+    height_px: int = 0
+    height_abs_offset: int | None = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +85,9 @@ class _ParsedPropertyBag:
     is_system_folder: bool = False
     has_group_link: bool = False
     group_track_ref: int | None = None
+    end_offset: int | None = None
+    expanded: bool = True
+    fixed_height_px: int | None = None
 
 
 def _parse_color_palette_at(data: bytes, marker_pos: int, end: int) -> tuple[CprColorEntry, ...]:
@@ -135,7 +145,9 @@ def _parse_property_bag(
     if pos + 4 > end:
         return _ParsedPropertyBag()
     prop_count = int(struct.unpack_from(">I", buf, pos)[0])
-    if prop_count == 0 or prop_count > 64:
+    if prop_count == 0:
+        return _ParsedPropertyBag(end_offset=pos + 4)
+    if prop_count > 64:
         return _ParsedPropertyBag()
     cur = pos + 4
     color_idx: int | None = None
@@ -143,20 +155,26 @@ def _parse_property_bag(
     is_sys = False
     has_grp = False
     grp_ref: int | None = None
+    expanded = True
+    fixed_h: int | None = None
     for _ in range(prop_count):
         if cur + 6 > end:
-            break
+            return _ParsedPropertyBag(color_idx, braf_abs, is_sys, has_grp, grp_ref, None, expanded, fixed_h)
         tag = buf[cur : cur + 4]
         ptype = int(struct.unpack_from(">H", buf, cur + 4)[0])
         val_pos = cur + 6
         if ptype in (REC_TYPE_INT64, REC_TYPE_FLOAT64, 0x0012):
             if val_pos + 8 > end:
-                break
+                return _ParsedPropertyBag(color_idx, braf_abs, is_sys, has_grp, grp_ref, None, expanded, fixed_h)
             if tag == b"braF" and ptype == REC_TYPE_INT64:
                 color_idx = int(struct.unpack_from(">q", buf, val_pos)[0])
                 braf_abs = base_abs + val_pos
             elif tag == b"FveD" and ptype == REC_TYPE_INT64:
                 is_sys = True
+            elif tag == b"dpxE" and ptype == REC_TYPE_INT64:
+                expanded = bool(struct.unpack_from(">q", buf, val_pos)[0])
+            elif tag == b"HxiF" and ptype == REC_TYPE_INT64:
+                fixed_h = int(struct.unpack_from(">q", buf, val_pos)[0])
             elif tag == b"tGgF" and ptype == 0x0012:
                 raw_ref = int(struct.unpack_from(">Q", buf, val_pos)[0])
                 if raw_ref > 0:
@@ -169,15 +187,31 @@ def _parse_property_bag(
                 rdr.read_bom_string()
                 cur = rdr.pos
             except CprCorruptFileError:
-                break
+                return _ParsedPropertyBag(color_idx, braf_abs, is_sys, has_grp, grp_ref, None, expanded, fixed_h)
         elif ptype in (0x0022, 0x0092):
             obj_hdr = read_archive_object_header(buf, val_pos, class_table, limit=end)
             if obj_hdr is None:
-                break
+                return _ParsedPropertyBag(color_idx, braf_abs, is_sys, has_grp, grp_ref, None, expanded, fixed_h)
             cur = obj_hdr.end_offset
         else:
-            break
-    return _ParsedPropertyBag(color_idx, braf_abs, is_sys, has_grp, grp_ref)
+            return _ParsedPropertyBag(color_idx, braf_abs, is_sys, has_grp, grp_ref, None, expanded, fixed_h)
+    return _ParsedPropertyBag(color_idx, braf_abs, is_sys, has_grp, grp_ref, cur, expanded, fixed_h)
+
+
+def _read_height_after_mtrack(
+    buf: bytes,
+    bag_end: int | None,
+    pay_end: int,
+    class_table: dict[int, tuple[str, int]],
+    base_abs: int,
+) -> tuple[int, int | None]:
+    if bag_end is None or bag_end >= pay_end:
+        return 0, None
+    mt_hdr = read_archive_object_header(buf, bag_end, class_table, limit=pay_end)
+    if mt_hdr is None or mt_hdr.end_offset + 4 > pay_end:
+        return 0, None
+    h = int(struct.unpack_from(">I", buf, mt_hdr.end_offset)[0])
+    return h, base_abs + mt_hdr.end_offset
 
 
 def _parse_track_node_meta(
@@ -186,20 +220,21 @@ def _parse_track_node_meta(
     pay_end: int,
     class_table: dict[int, tuple[str, int]],
     base_abs: int,
-) -> tuple[str | None, bool, int | None, int | None]:
-    """Extract ``(track_name, selected, color_index, braf_value_abs_offset)`` structurally."""
+) -> tuple[str | None, bool, int | None, int | None, int, int | None]:
+    """Extract ``(track_name, selected, color_index, braf_abs, height_px, height_abs)`` structurally."""
     if pay_off + 26 > pay_end:
-        return None, False, None, None
+        return None, False, None, None, 0, None
     selected = bool(struct.unpack_from(">H", buf, pay_off)[0])
     node_hdr = read_archive_object_header(buf, pay_off + 26, class_table, limit=pay_end)
     if node_hdr is None:
-        return None, selected, None, None
+        return None, selected, None, None, 0, None
     try:
         name = BinaryReader(buf, node_hdr.payload_offset, node_hdr.end_offset).read_bom_string().strip()
     except CprCorruptFileError:
-        return None, selected, None, None
+        return None, selected, None, None, 0, None
     bag = _parse_property_bag(buf, node_hdr.end_offset, pay_end, class_table, base_abs)
-    return name, selected, bag.color_index, bag.braf_value_abs_offset
+    height_px, height_abs = _read_height_after_mtrack(buf, bag.end_offset, pay_end, class_table, base_abs)
+    return name, selected, bag.color_index, bag.braf_value_abs_offset, height_px, height_abs
 
 
 @dataclass
@@ -218,7 +253,7 @@ def _append_track_span(
     is_sys: bool,
     parent_count_abs: int,
 ) -> None:
-    tname, selected, color_idx, braf_abs = _parse_track_node_meta(
+    tname, selected, color_idx, braf_abs, height_px, height_abs = _parse_track_node_meta(
         ctx.buf, chdr.payload_offset, chdr.end_offset, ctx.class_table, ctx.base_abs
     )
     if tname is None:
@@ -236,6 +271,8 @@ def _append_track_span(
             braf_value_abs_offset=braf_abs,
             abs_header_offset=ctx.base_abs + chdr.header_offset,
             parent_count_abs_offset=parent_count_abs,
+            height_px=height_px,
+            height_abs_offset=height_abs,
         )
     )
 
@@ -268,6 +305,9 @@ def _walk_tracklist(
     has_grp = False
     if folder_hdr is not None:
         bag = _parse_property_bag(ctx.buf, hdr.end_offset, folder_hdr.end_offset, ctx.class_table, ctx.base_abs)
+        f_height_px, f_height_abs = _read_height_after_mtrack(
+            ctx.buf, bag.end_offset, folder_hdr.end_offset, ctx.class_table, ctx.base_abs
+        )
         has_grp = bag.has_group_link
         is_sys = is_sys or bag.is_system_folder or (depth == 1 and list_name in SYSTEM_FOLDER_NAMES)
         next_path = (*folder_path, list_name)
@@ -285,6 +325,10 @@ def _walk_tracklist(
                 group_track_ref=bag.group_track_ref,
                 abs_header_offset=ctx.base_abs + folder_hdr.header_offset,
                 parent_count_abs_offset=parent_count_abs,
+                height_px=f_height_px,
+                height_abs_offset=f_height_abs,
+                expanded=bag.expanded,
+                fixed_height_px=bag.fixed_height_px,
             )
         )
     else:
@@ -408,6 +452,8 @@ def build_archive_folder_tree(
             children=tuple(_build(c) for c in children_map.get(idx, ())),
             group_track_index=linked.index if linked is not None else None,
             group_channel_index=linked.channel_index if linked is not None else None,
+            height_px=fs.height_px,
+            height_rows=height_px_to_track_rows(fs.height_px),
         )
 
     return tuple(_build(r) for r in children_map.get(None, ()))
@@ -505,6 +551,8 @@ def extract_archive_tracks(
                 color_hex=col.rgb_hex if col is not None else None,
                 selected=span.selected,
                 is_system=span.is_system,
+                height_px=span.height_px,
+                height_rows=height_px_to_track_rows(span.height_px),
             )
         )
     track_tuple = tuple(tracks)

@@ -44,6 +44,9 @@ class WindowEntrySpan:
     zoom_left: float | None = None
     zoom_left_abs_offset: int | None = None
     zoom_right: float | None = None
+    zoom_right_abs_offset: int | None = None
+    zoom_factor: float | None = None
+    zoom_factor_abs_offset: int | None = None
     maximized: bool | None = None
 
 
@@ -75,15 +78,28 @@ def _entries_in_z_order(span: WindowLayoutSpan) -> tuple[WindowEntrySpan, ...]:
 def _extract_arrange_state_fields(
     state_rec: CprRecord | None,
     base_abs: int,
-) -> tuple[int | None, int | None, float | None, int | None, float | None, bool | None]:
+) -> tuple[
+    int | None,
+    int | None,
+    float | None,
+    int | None,
+    float | None,
+    int | None,
+    float | None,
+    int | None,
+    bool | None,
+]:
     children = child_object(state_rec)
     if children is None:
-        return None, None, None, None, None, None
+        return None, None, None, None, None, None, None, None, None
     vscroll: int | None = None
     vscroll_off: int | None = None
     zleft: float | None = None
     zleft_off: int | None = None
     zright: float | None = None
+    zright_off: int | None = None
+    zfactor: float | None = None
+    zfactor_off: int | None = None
     maximized: bool | None = None
 
     zl_rec = find_child(children, "Zoom Left")
@@ -93,8 +109,14 @@ def _extract_arrange_state_fields(
             zleft = zl_rec.value
     zr_rec = find_child(children, "Zoom Right")
     if zr_rec is not None and zr_rec.type_code == REC_TYPE_FLOAT64 and isinstance(zr_rec.value, float):
+        zright_off = base_abs + zr_rec.end_offset - 8
         if math.isfinite(zr_rec.value):
             zright = zr_rec.value
+    zf_rec = find_child(children, "Zoom Factor")
+    if zf_rec is not None and zf_rec.type_code == REC_TYPE_FLOAT64 and isinstance(zf_rec.value, float):
+        zfactor_off = base_abs + zf_rec.end_offset - 8
+        if math.isfinite(zf_rec.value):
+            zfactor = zf_rec.value
     mx_rec = find_child(children, "Maximized")
     if mx_rec is not None and mx_rec.type_code == REC_TYPE_INT64 and isinstance(mx_rec.value, int):
         maximized = bool(mx_rec.value)
@@ -113,7 +135,7 @@ def _extract_arrange_state_fields(
                         vscroll = int(rec.value)
                         vscroll_off = base_abs + rec.end_offset - 8
                         break
-    return vscroll, vscroll_off, zleft, zleft_off, zright, maximized
+    return vscroll, vscroll_off, zleft, zleft_off, zright, zright_off, zfactor, zfactor_off, maximized
 
 
 def _entry_from_record_group(
@@ -126,10 +148,10 @@ def _entry_from_record_group(
     if fid_rec is None or not isinstance(fid_rec.value, str) or not fid_rec.value:
         return None
     state_rec = next((r for r in recs if r.name == "State"), None)
-    vscroll, vscroll_off, zleft, zleft_off, zright, maximized = (
+    vscroll, vscroll_off, zleft, zleft_off, zright, zright_off, zfactor, zfactor_off, maximized = (
         _extract_arrange_state_fields(state_rec, base_abs)
         if fid_rec.value == "PArrangeWindow"
-        else (None, None, None, None, None, None)
+        else (None, None, None, None, None, None, None, None, None)
     )
     return WindowEntrySpan(
         factory_id=fid_rec.value,
@@ -140,6 +162,9 @@ def _entry_from_record_group(
         zoom_left=zleft,
         zoom_left_abs_offset=zleft_off,
         zoom_right=zright,
+        zoom_right_abs_offset=zright_off,
+        zoom_factor=zfactor,
+        zoom_factor_abs_offset=zfactor_off,
         maximized=maximized,
     )
 
@@ -372,5 +397,6 @@ def extract_window_view(data: bytes, header: CprHeaderInfo) -> CprWindowView:
         vertical_scroll=arrange.vertical_scroll if arrange is not None else None,
         zoom_left=arrange.zoom_left if arrange is not None else None,
         zoom_right=arrange.zoom_right if arrange is not None else None,
+        zoom_factor=arrange.zoom_factor if arrange is not None else None,
         maximized=arrange.maximized if arrange is not None else None,
     )

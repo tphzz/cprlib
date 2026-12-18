@@ -11,7 +11,20 @@ import math
 from pathlib import Path
 from typing import Any, Literal
 
-from ._core.models import CprValidationError, CprVolumeCurveBezier
+from ._core.automation import (
+    CprAutomationLaneSpec,
+    decode_automation_value,
+    encode_automation_value,
+    validate_value_range,
+)
+from ._core.models import (
+    AutomationTargetKind,
+    CprAutomationPoint,
+    CprAutomationTarget,
+    CprCurveBezier,
+    CprValidationError,
+)
+from ._core.units import CPR_TRACK_HEIGHT_DEFAULT_PX, resolve_height_px
 from ._writing.blueprint_helpers import validate_pan, validate_pre_gain_db, validate_volume_db
 from .writer import (
     OfflineAudioEventSpec,
@@ -68,10 +81,28 @@ def _opt_int(mapping: Mapping[str, Any], key: str) -> int | None:
 def _req_float(val: object, label: str) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise CprValidationError(f"Expected real number for {label!r}, got {val!r}")
-    fval = float(val)
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise CprValidationError(f"Field {label!r} overflows float64: {val!r}") from exc
     if not math.isfinite(fval):
         raise CprValidationError(f"Field {label!r} must be a finite real number, got {val!r}")
     return fval
+
+
+def _validate_zoom_triple(
+    zoom_left: float | None,
+    zoom_right: float | None,
+    zoom_factor: float | None,
+) -> tuple[float | None, float | None, float | None]:
+    zl = _req_float(zoom_left, "zoom_left") if zoom_left is not None else None
+    zr = _req_float(zoom_right, "zoom_right") if zoom_right is not None else None
+    zf = _req_float(zoom_factor, "zoom_factor") if zoom_factor is not None else None
+    if zf is not None and zf <= 0.0:
+        raise CprValidationError(f"zoom_factor must be positive, got {zoom_factor!r}")
+    if zl is not None and zr is not None and zr <= zl:
+        raise CprValidationError(f"zoom_right ({zr}) must be greater than zoom_left ({zl})")
+    return zl, zr, zf
 
 
 def _req_db_float(val: object, label: str) -> float:
@@ -107,10 +138,45 @@ def _opt_float(mapping: Mapping[str, Any], key: str) -> float | None:
     return _req_float(mapping[key], key)
 
 
+def _resolve_builder_height(
+    height_rows: float | int | None,
+    height_px: int | None,
+    *,
+    default_px: int | None = CPR_TRACK_HEIGHT_DEFAULT_PX,
+    allow_zero: bool = False,
+) -> int | None:
+    try:
+        return resolve_height_px(
+            height_rows=height_rows,
+            height_px=height_px,
+            default_px=default_px,
+            allow_zero=allow_zero,
+        )
+    except ValueError as exc:
+        raise CprValidationError(str(exc)) from exc
+
+
+def _opt_height_from_dict(
+    mapping: Mapping[str, Any],
+    *,
+    default_px: int | None = CPR_TRACK_HEIGHT_DEFAULT_PX,
+    allow_zero: bool = False,
+) -> int | None:
+    raw_rows = mapping.get("height_rows")
+    raw_px = mapping.get("height_px")
+    return _resolve_builder_height(raw_rows, raw_px, default_px=default_px, allow_zero=allow_zero)
+
+
 def _req_bool(val: object, label: str) -> bool:
     if not isinstance(val, bool):
         raise CprValidationError(f"Expected boolean for {label!r}, got {val!r}")
     return val
+
+
+def _opt_bool(mapping: Mapping[str, Any], key: str) -> bool | None:
+    if key not in mapping or mapping[key] is None:
+        return None
+    return _req_bool(mapping[key], key)
 
 
 def _req_seq(mapping: Mapping[str, Any], key: str) -> Sequence[Any]:
@@ -176,6 +242,18 @@ def _parse_colors(mapping: Mapping[str, Any]) -> tuple[tuple[str, int], ...] | N
     return tuple(out)
 
 
+def _opt_bezier_from_dict(raw_bez: object, label: str) -> CprCurveBezier | None:
+    if raw_bez is None:
+        return None
+    if not isinstance(raw_bez, Mapping):
+        raise CprValidationError(f"{label} must be an object, got {type(raw_bez).__name__}")
+    return CprCurveBezier(
+        ctrl_x=_req_float(raw_bez.get("ctrl_x"), f"{label}.ctrl_x"),
+        ctrl_y=_req_float(raw_bez.get("ctrl_y"), f"{label}.ctrl_y"),
+        weight=_req_float(raw_bez.get("weight", 1.0), f"{label}.weight"),
+    )
+
+
 def _as_dict_curve_point(pt: OfflineVolumeCurvePoint) -> dict[str, Any]:
     out: dict[str, Any] = {"gain_db": _encode_db_json(pt.gain_db, "gain_db")}
     if pt.position_samples is not None:
@@ -190,22 +268,154 @@ def _as_dict_curve_point(pt: OfflineVolumeCurvePoint) -> dict[str, Any]:
 def _curve_point_from_dict(raw: object) -> OfflineVolumeCurvePoint:
     if not isinstance(raw, Mapping):
         raise CprValidationError(f"Volume curve point must be an object, got {type(raw).__name__}")
-    raw_bez = raw.get("bezier")
-    bezier: CprVolumeCurveBezier | None = None
-    if raw_bez is not None:
-        if not isinstance(raw_bez, Mapping):
-            raise CprValidationError(f"Volume curve bezier must be an object, got {type(raw_bez).__name__}")
-        bezier = CprVolumeCurveBezier(
-            ctrl_x=_req_float(raw_bez.get("ctrl_x"), "bezier.ctrl_x"),
-            ctrl_y=_req_float(raw_bez.get("ctrl_y"), "bezier.ctrl_y"),
-            weight=_req_float(raw_bez.get("weight", 1.0), "bezier.weight"),
-        )
     return OfflineVolumeCurvePoint(
         position_samples=_opt_float(raw, "position_samples"),
         position_sec=_opt_float(raw, "position_sec"),
         gain_db=_req_db_float(raw.get("gain_db", 0.0), "gain_db"),
-        bezier=bezier,
+        bezier=_opt_bezier_from_dict(raw.get("bezier"), "bezier"),
     )
+
+
+_VALID_AUTO_KINDS: frozenset[str] = frozenset(
+    {
+        "volume",
+        "mute",
+        "pan",
+        "pre_gain",
+        "pre_low_cut_on",
+        "send_level",
+        "send_on",
+        "insert_bypass",
+        "insert_param",
+        "channel_eq_param",
+        "raw",
+    }
+)
+
+
+def _as_dict_automation_target(target: CprAutomationTarget) -> dict[str, Any]:
+    out: dict[str, Any] = {"kind": target.kind}
+    if target.slot_index is not None:
+        out["slot_index"] = target.slot_index
+    if target.param_tag is not None:
+        out["param_tag"] = target.param_tag
+    if target.param_id is not None:
+        out["param_id"] = target.param_id
+    if target.device_path:
+        out["device_path"] = target.device_path
+    return out
+
+
+def _target_from_dict(raw: object) -> CprAutomationTarget:
+    if not isinstance(raw, Mapping):
+        raise CprValidationError(f"Automation target must be an object, got {type(raw).__name__}")
+    kind_str = _req_str(raw, "kind")
+    if kind_str not in _VALID_AUTO_KINDS:
+        raise CprValidationError(f"Unknown automation target kind {kind_str!r}")
+    kind: AutomationTargetKind = kind_str  # type: ignore[assignment]
+    return CprAutomationTarget(
+        kind=kind,
+        slot_index=_opt_int(raw, "slot_index"),
+        param_tag=_opt_int(raw, "param_tag"),
+        param_id=_opt_int(raw, "param_id"),
+        device_path=_opt_str(raw, "device_path"),
+    )
+
+
+def _as_dict_automation_point(lane: CprAutomationLaneSpec, pt: CprAutomationPoint) -> dict[str, Any]:
+    out: dict[str, Any] = {"position_ticks": pt.position_ticks}
+    eff_disc = bool(lane.discrete)
+    decoded = decode_automation_value(lane.target, pt.value, value_range=lane.value_range, discrete=eff_disc)
+    try:
+        reencoded = encode_automation_value(lane.target, decoded, value_range=lane.value_range, discrete=eff_disc)
+    except CprValidationError:
+        reencoded = math.nan
+    if reencoded == pt.value:
+        out["value"] = decoded if isinstance(decoded, bool) else _encode_db_json(decoded, "automation.value")
+    else:
+        out["value_norm"] = pt.value
+    if pt.bezier is not None:
+        out["bezier"] = {"ctrl_x": pt.bezier.ctrl_x, "ctrl_y": pt.bezier.ctrl_y, "weight": pt.bezier.weight}
+    return out
+
+
+def _automation_point_from_dict(
+    raw: object,
+    target: CprAutomationTarget,
+    value_range: tuple[float, float] | None,
+    eff_disc: bool,
+) -> CprAutomationPoint:
+    if not isinstance(raw, Mapping):
+        raise CprValidationError(f"Automation point must be an object, got {type(raw).__name__}")
+    pos = _req_float(raw.get("position_ticks"), "automation.point.position_ticks")
+    has_val = "value" in raw
+    has_norm = "value_norm" in raw
+    if has_val == has_norm:
+        raise CprValidationError("Automation point must specify exactly one of 'value' or 'value_norm'")
+    if has_norm:
+        norm = _req_float(raw["value_norm"], "automation.point.value_norm")
+    else:
+        raw_val = raw["value"]
+        if target.kind in ("volume", "send_level"):
+            val: float | bool = _req_db_float(raw_val, "automation.point.value")
+        elif isinstance(raw_val, bool):
+            val = raw_val
+        else:
+            val = _req_float(raw_val, "automation.point.value")
+        norm = encode_automation_value(target, val, value_range=value_range, discrete=eff_disc)
+    return CprAutomationPoint(
+        position_ticks=pos,
+        value=norm,
+        bezier=_opt_bezier_from_dict(raw.get("bezier"), "automation.point.bezier"),
+    )
+
+
+def _as_dict_automation_lane(lane: CprAutomationLaneSpec) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "target": _as_dict_automation_target(lane.target),
+        "points": [_as_dict_automation_point(lane, pt) for pt in lane.points],
+    }
+    for fname in ("read_enabled", "write_enabled", "visible", "discrete", "bipolar"):
+        val = getattr(lane, fname)
+        if val is not None:
+            out[fname] = val
+    if lane.height_px is not None:
+        out["height_px"] = lane.height_px
+    if lane.value_range is not None:
+        out["value_range"] = [lane.value_range[0], lane.value_range[1]]
+    return out
+
+
+def _automation_lane_from_dict(raw: object) -> CprAutomationLaneSpec:
+    if not isinstance(raw, Mapping):
+        raise CprValidationError(f"Automation lane spec must be an object, got {type(raw).__name__}")
+    target = _target_from_dict(raw.get("target"))
+    discrete = _opt_bool(raw, "discrete")
+    raw_vr = raw.get("value_range")
+    vrange: tuple[float, float] | None = None
+    if raw_vr is not None:
+        if not isinstance(raw_vr, (list, tuple)) or len(raw_vr) != 2:
+            raise CprValidationError(f"automation.value_range must be a 2-element list, got {raw_vr!r}")
+        vrange = validate_value_range((raw_vr[0], raw_vr[1]))
+    eff_disc = bool(discrete) if target.kind in ("insert_param", "channel_eq_param", "raw") else False
+    pts = tuple(_automation_point_from_dict(p, target, vrange, eff_disc) for p in _req_seq(raw, "points"))
+    return CprAutomationLaneSpec(
+        target=target,
+        points=pts,
+        read_enabled=_opt_bool(raw, "read_enabled"),
+        write_enabled=_opt_bool(raw, "write_enabled"),
+        visible=_opt_bool(raw, "visible"),
+        height_px=_opt_height_from_dict(raw, default_px=None, allow_zero=True),
+        discrete=discrete,
+        bipolar=_opt_bool(raw, "bipolar"),
+        value_range=vrange,
+    )
+
+
+def _validate_auto_lane_spec(lane: object) -> CprAutomationLaneSpec:
+    if not isinstance(lane, CprAutomationLaneSpec):
+        raise CprValidationError(f"Automation lane must be CprAutomationLaneSpec, got {type(lane).__name__}")
+    return lane
 
 
 def _as_dict_send(send: OfflineSendSpec) -> dict[str, Any]:
@@ -252,6 +462,8 @@ def _as_dict_insert(ins: OfflineInsertSpec) -> dict[str, Any]:
         out["audio_component"] = base64.b64encode(ins.audio_component).decode("ascii")
     if ins.edit_controller:
         out["edit_controller"] = base64.b64encode(ins.edit_controller).decode("ascii")
+    if ins.bypass_tag is not None:
+        out["bypass_tag"] = ins.bypass_tag
     return out
 
 
@@ -269,6 +481,7 @@ def _insert_from_dict(raw: object) -> OfflineInsertSpec:
         output_arrangements=_parse_arrangements(raw, "output_arrangements"),
         audio_component=_opt_b64_bytes(raw, "audio_component"),
         edit_controller=_opt_b64_bytes(raw, "edit_controller"),
+        bypass_tag=_opt_int(raw, "bypass_tag"),
     )
 
 
@@ -302,6 +515,10 @@ def _as_dict_master(mc: OfflineMasterChannelSpec) -> dict[str, Any]:
     }
     if mc.inserts:
         out["inserts"] = [_as_dict_insert(i) for i in mc.inserts]
+    if mc.automation_lanes:
+        out["automation_lanes"] = [_as_dict_automation_lane(a) for a in mc.automation_lanes]
+    if mc.automation_expanded:
+        out["automation_expanded"] = True
     return out
 
 
@@ -314,6 +531,8 @@ def _master_from_dict(raw: object) -> OfflineMasterChannelSpec:
         phase_invert=_req_bool(raw.get("phase_invert", False), "master_channel.phase_invert"),
         muted=_req_bool(raw.get("muted", False), "master_channel.muted"),
         inserts=tuple(_insert_from_dict(i) for i in _req_seq(raw, "inserts")),
+        automation_lanes=tuple(_automation_lane_from_dict(a) for a in _req_seq(raw, "automation_lanes")),
+        automation_expanded=_req_bool(raw.get("automation_expanded", False), "master_channel.automation_expanded"),
     )
 
 
@@ -390,18 +609,23 @@ def _as_dict_folder(f: OfflineFolderRequest) -> dict[str, Any]:
     }
     if f.order is not None:
         out["order"] = f.order
+    if f.height_px != CPR_TRACK_HEIGHT_DEFAULT_PX:
+        out["height_px"] = f.height_px
     return out
 
 
 def _folder_from_dict(raw: object) -> OfflineFolderRequest:
     if not isinstance(raw, Mapping):
         raise CprValidationError(f"Folder spec must be an object, got {type(raw).__name__}")
+    h_px = _opt_height_from_dict(raw)
+    assert h_px is not None
     return OfflineFolderRequest(
         name=_req_str(raw, "name"),
         parent_folder=_opt_str(raw, "parent_folder"),
         color_index=_opt_int(raw, "color_index"),
         expanded=_req_bool(raw.get("expanded", True), "expanded"),
         order=_opt_int(raw, "order"),
+        height_px=h_px,
     )
 
 
@@ -427,14 +651,22 @@ def _as_dict_bus_channel(req: OfflineGroupChannelRequest | OfflineFxChannelReque
         out["inserts"] = [_as_dict_insert(i) for i in req.inserts]
     if req.sends:
         out["sends"] = [_as_dict_send(s) for s in req.sends]
+    if req.automation_lanes:
+        out["automation_lanes"] = [_as_dict_automation_lane(a) for a in req.automation_lanes]
+    if req.automation_expanded:
+        out["automation_expanded"] = True
     if req.order is not None:
         out["order"] = req.order
+    if req.height_px != CPR_TRACK_HEIGHT_DEFAULT_PX:
+        out["height_px"] = req.height_px
     return out
 
 
 def _group_channel_from_dict(raw: object) -> OfflineGroupChannelRequest:
     if not isinstance(raw, Mapping):
         raise CprValidationError(f"Group channel spec must be an object, got {type(raw).__name__}")
+    h_px = _opt_height_from_dict(raw)
+    assert h_px is not None
     return OfflineGroupChannelRequest(
         name=_req_str(raw, "name"),
         channels=_req_int(raw.get("channels", 2), "channels"),
@@ -451,13 +683,18 @@ def _group_channel_from_dict(raw: object) -> OfflineGroupChannelRequest:
         vca_group=_opt_str(raw, "vca_group"),
         inserts=tuple(_insert_from_dict(i) for i in _req_seq(raw, "inserts")),
         sends=tuple(_send_from_dict(s) for s in _req_seq(raw, "sends")),
+        automation_lanes=tuple(_automation_lane_from_dict(a) for a in _req_seq(raw, "automation_lanes")),
+        automation_expanded=_req_bool(raw.get("automation_expanded", False), "automation_expanded"),
         order=_opt_int(raw, "order"),
+        height_px=h_px,
     )
 
 
 def _fx_channel_from_dict(raw: object) -> OfflineFxChannelRequest:
     if not isinstance(raw, Mapping):
         raise CprValidationError(f"FX channel spec must be an object, got {type(raw).__name__}")
+    h_px = _opt_height_from_dict(raw)
+    assert h_px is not None
     return OfflineFxChannelRequest(
         name=_req_str(raw, "name"),
         channels=_req_int(raw.get("channels", 2), "channels"),
@@ -473,7 +710,10 @@ def _fx_channel_from_dict(raw: object) -> OfflineFxChannelRequest:
         vca_group=_opt_str(raw, "vca_group"),
         inserts=tuple(_insert_from_dict(i) for i in _req_seq(raw, "inserts")),
         sends=tuple(_send_from_dict(s) for s in _req_seq(raw, "sends")),
+        automation_lanes=tuple(_automation_lane_from_dict(a) for a in _req_seq(raw, "automation_lanes")),
+        automation_expanded=_req_bool(raw.get("automation_expanded", False), "automation_expanded"),
         order=_opt_int(raw, "order"),
+        height_px=h_px,
     )
 
 
@@ -488,14 +728,22 @@ def _as_dict_vca(req: OfflineVcaFaderRequest) -> dict[str, Any]:
     }
     if req.vca_group is not None:
         out["vca_group"] = req.vca_group
+    if req.automation_lanes:
+        out["automation_lanes"] = [_as_dict_automation_lane(a) for a in req.automation_lanes]
+    if req.automation_expanded:
+        out["automation_expanded"] = True
     if req.order is not None:
         out["order"] = req.order
+    if req.height_px != CPR_TRACK_HEIGHT_DEFAULT_PX:
+        out["height_px"] = req.height_px
     return out
 
 
 def _vca_from_dict(raw: object) -> OfflineVcaFaderRequest:
     if not isinstance(raw, Mapping):
         raise CprValidationError(f"VCA fader spec must be an object, got {type(raw).__name__}")
+    h_px = _opt_height_from_dict(raw)
+    assert h_px is not None
     return OfflineVcaFaderRequest(
         name=_req_str(raw, "name"),
         controls_group=_opt_str(raw, "controls_group"),
@@ -504,7 +752,10 @@ def _vca_from_dict(raw: object) -> OfflineVcaFaderRequest:
         muted=_req_bool(raw.get("muted", False), "muted"),
         color_index=_opt_int(raw, "color_index"),
         vca_group=_opt_str(raw, "vca_group"),
+        automation_lanes=tuple(_automation_lane_from_dict(a) for a in _req_seq(raw, "automation_lanes")),
+        automation_expanded=_req_bool(raw.get("automation_expanded", False), "automation_expanded"),
         order=_opt_int(raw, "order"),
+        height_px=h_px,
     )
 
 
@@ -531,14 +782,22 @@ def _as_dict_track(t: OfflineAudioTrackRequest) -> dict[str, Any]:
         out["inserts"] = [_as_dict_insert(i) for i in t.inserts]
     if t.sends:
         out["sends"] = [_as_dict_send(s) for s in t.sends]
+    if t.automation_lanes:
+        out["automation_lanes"] = [_as_dict_automation_lane(a) for a in t.automation_lanes]
+    if t.automation_expanded:
+        out["automation_expanded"] = True
     if t.order is not None:
         out["order"] = t.order
+    if t.height_px != CPR_TRACK_HEIGHT_DEFAULT_PX:
+        out["height_px"] = t.height_px
     return out
 
 
 def _track_from_dict(raw: object) -> OfflineAudioTrackRequest:
     if not isinstance(raw, Mapping):
         raise CprValidationError(f"Track spec must be an object, got {type(raw).__name__}")
+    h_px = _opt_height_from_dict(raw)
+    assert h_px is not None
     return OfflineAudioTrackRequest(
         name=_req_str(raw, "name"),
         channels=_opt_int(raw, "channels"),
@@ -556,7 +815,10 @@ def _track_from_dict(raw: object) -> OfflineAudioTrackRequest:
         inserts=tuple(_insert_from_dict(i) for i in _req_seq(raw, "inserts")),
         sends=tuple(_send_from_dict(s) for s in _req_seq(raw, "sends")),
         events=tuple(_event_from_dict(ev) for ev in _req_seq(raw, "events")),
+        automation_lanes=tuple(_automation_lane_from_dict(a) for a in _req_seq(raw, "automation_lanes")),
+        automation_expanded=_req_bool(raw.get("automation_expanded", False), "automation_expanded"),
         order=_opt_int(raw, "order"),
+        height_px=h_px,
     )
 
 
@@ -583,6 +845,9 @@ class CprSessionSpec:
     tracks: tuple[OfflineAudioTrackRequest, ...] = ()
     initial_view: Literal["project", "mixer"] | None = "project"
     deselect_tracks: bool = True
+    zoom_left: float | None = None
+    zoom_right: float | None = None
+    zoom_factor: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this spec to a plain JSON-compatible dictionary."""
@@ -615,6 +880,12 @@ class CprSessionSpec:
             out["fx_channels"] = [_as_dict_bus_channel(fx) for fx in self.fx_channels]
         if self.vca_faders:
             out["vca_faders"] = [_as_dict_vca(v) for v in self.vca_faders]
+        if self.zoom_left is not None:
+            out["zoom_left"] = self.zoom_left
+        if self.zoom_right is not None:
+            out["zoom_right"] = self.zoom_right
+        if self.zoom_factor is not None:
+            out["zoom_factor"] = self.zoom_factor
         return out
 
     def to_json(self, *, indent: int = 2) -> str:
@@ -642,6 +913,11 @@ class CprSessionSpec:
         else:
             raise CprValidationError(f"initial_view must be 'project', 'mixer', or None, got {raw_view!r}")
         raw_mc = data.get("master_channel")
+        zl, zr, zf = _validate_zoom_triple(
+            _opt_float(data, "zoom_left"),
+            _opt_float(data, "zoom_right"),
+            _opt_float(data, "zoom_factor"),
+        )
         return cls(
             sample_rate=_req_float(data.get("sample_rate", 48000.0), "sample_rate"),
             bit_depth=_req_int(data.get("bit_depth", 24), "bit_depth"),
@@ -662,6 +938,9 @@ class CprSessionSpec:
             tracks=tuple(_track_from_dict(t) for t in _req_seq(data, "tracks")),
             initial_view=view_val,
             deselect_tracks=_req_bool(data.get("deselect_tracks", True), "deselect_tracks"),
+            zoom_left=zl,
+            zoom_right=zr,
+            zoom_factor=zf,
         )
 
     @classmethod
@@ -715,6 +994,9 @@ class CprSessionSpec:
             tracks=self.tracks,
             initial_view=self.initial_view,
             deselect_tracks=self.deselect_tracks,
+            zoom_left=self.zoom_left,
+            zoom_right=self.zoom_right,
+            zoom_factor=self.zoom_factor,
         )
 
 
@@ -750,6 +1032,10 @@ def _validate_insert_spec(spec: OfflineInsertSpec) -> OfflineInsertSpec:
     _coerce_arrangements(spec.output_arrangements, "output_arrangements")
     _coerce_state_bytes(spec.audio_component, "audio_component")
     _coerce_state_bytes(spec.edit_controller, "edit_controller")
+    if spec.bypass_tag is not None:
+        tag = _req_int(spec.bypass_tag, "bypass_tag")
+        if not (0 <= tag <= 0xFFFFFFFF):
+            raise CprValidationError(f"bypass_tag must be in 0..0xFFFFFFFF, got {tag!r}")
     return spec
 
 
@@ -792,7 +1078,10 @@ class CprBusBuilder:
         self._vca_group = req.vca_group
         self._inserts: list[OfflineInsertSpec] = list(req.inserts)
         self._sends: list[OfflineSendSpec] = list(req.sends)
+        self._automation_lanes: list[CprAutomationLaneSpec] = list(req.automation_lanes)
+        self._automation_expanded: bool = req.automation_expanded
         self._order = req.order
+        self._height_px: int = req.height_px
 
     def set_volume(self, volume_db: float) -> CprBusBuilder:
         self._volume_db = _req_db_float(volume_db, "volume_db")
@@ -849,6 +1138,7 @@ class CprBusBuilder:
         output_arrangements: Sequence[Sequence[int]] = (),
         audio_component: bytes = b"",
         edit_controller: bytes = b"",
+        bypass_tag: int | None = None,
     ) -> CprBusBuilder:
         """Append one VST3 insert slot (0..15) to this Group or FX Channel."""
         self._inserts.append(
@@ -864,6 +1154,7 @@ class CprBusBuilder:
                     output_arrangements=_coerce_arrangements(output_arrangements, "output_arrangements"),
                     audio_component=_coerce_state_bytes(audio_component, "audio_component"),
                     edit_controller=_coerce_state_bytes(edit_controller, "edit_controller"),
+                    bypass_tag=bypass_tag,
                 )
             )
         )
@@ -885,6 +1176,29 @@ class CprBusBuilder:
         )
         return self
 
+    def add_automation(self, lane: CprAutomationLaneSpec) -> CprBusBuilder:
+        """Append one automation lane to this Group or FX Channel."""
+        self._automation_lanes.append(_validate_auto_lane_spec(lane))
+        return self
+
+    def set_automation_expanded(self, expanded: bool) -> CprBusBuilder:
+        """Set whether this Group or FX Channel opens with its automation subtracks expanded."""
+        self._automation_expanded = _req_bool(expanded, "automation_expanded")
+        return self
+
+    def set_height(
+        self,
+        *,
+        height_rows: float | int | None = None,
+        height_px: int | None = None,
+    ) -> CprBusBuilder:
+        """Set this Group or FX Channel's vertical row height (``0.5`` or whole ``>= 1`` rows, or pixels)."""
+        h_px = _resolve_builder_height(height_rows, height_px, default_px=None)
+        if h_px is None:
+            raise CprValidationError("Specify either height_rows or height_px")
+        self._height_px = h_px
+        return self
+
     def to_group_request(self) -> OfflineGroupChannelRequest:
         if not self._is_group:
             raise CprValidationError("Cannot convert FX CprBusBuilder to OfflineGroupChannelRequest")
@@ -904,7 +1218,10 @@ class CprBusBuilder:
             vca_group=self._vca_group,
             inserts=tuple(self._inserts),
             sends=tuple(self._sends),
+            automation_lanes=tuple(self._automation_lanes),
+            automation_expanded=self._automation_expanded,
             order=self._order,
+            height_px=self._height_px,
         )
 
     def to_fx_request(self) -> OfflineFxChannelRequest:
@@ -925,7 +1242,10 @@ class CprBusBuilder:
             vca_group=self._vca_group,
             inserts=tuple(self._inserts),
             sends=tuple(self._sends),
+            automation_lanes=tuple(self._automation_lanes),
+            automation_expanded=self._automation_expanded,
             order=self._order,
+            height_px=self._height_px,
         )
 
 
@@ -940,7 +1260,10 @@ class CprVcaBuilder:
         self._muted = req.muted
         self._color_index = req.color_index
         self._vca_group = req.vca_group
+        self._automation_lanes: list[CprAutomationLaneSpec] = list(req.automation_lanes)
+        self._automation_expanded: bool = req.automation_expanded
         self._order = req.order
+        self._height_px: int = req.height_px
 
     def set_volume(self, volume_db: float) -> CprVcaBuilder:
         self._volume_db = _req_db_float(volume_db, "volume_db")
@@ -968,6 +1291,29 @@ class CprVcaBuilder:
         self._vca_group = vca_group
         return self
 
+    def add_automation(self, lane: CprAutomationLaneSpec) -> CprVcaBuilder:
+        """Append one automation lane to this VCA Fader Track."""
+        self._automation_lanes.append(_validate_auto_lane_spec(lane))
+        return self
+
+    def set_automation_expanded(self, expanded: bool) -> CprVcaBuilder:
+        """Set whether this VCA Fader Track opens with its automation subtracks expanded."""
+        self._automation_expanded = _req_bool(expanded, "automation_expanded")
+        return self
+
+    def set_height(
+        self,
+        *,
+        height_rows: float | int | None = None,
+        height_px: int | None = None,
+    ) -> CprVcaBuilder:
+        """Set this VCA Fader Track's vertical row height (``0.5`` or whole ``>= 1`` rows, or pixels)."""
+        h_px = _resolve_builder_height(height_rows, height_px, default_px=None)
+        if h_px is None:
+            raise CprValidationError("Specify either height_rows or height_px")
+        self._height_px = h_px
+        return self
+
     def to_request(self) -> OfflineVcaFaderRequest:
         return OfflineVcaFaderRequest(
             name=self._name,
@@ -977,7 +1323,10 @@ class CprVcaBuilder:
             muted=self._muted,
             color_index=self._color_index,
             vca_group=self._vca_group,
+            automation_lanes=tuple(self._automation_lanes),
+            automation_expanded=self._automation_expanded,
             order=self._order,
+            height_px=self._height_px,
         )
 
 
@@ -1001,7 +1350,10 @@ class CprTrackBuilder:
         self._inserts: list[OfflineInsertSpec] = list(track_req.inserts)
         self._sends: list[OfflineSendSpec] = list(track_req.sends)
         self._events: list[OfflineAudioEventSpec] = list(track_req.events)
+        self._automation_lanes: list[CprAutomationLaneSpec] = list(track_req.automation_lanes)
+        self._automation_expanded: bool = track_req.automation_expanded
         self._order = track_req.order
+        self._height_px: int = track_req.height_px
 
     def set_volume(self, volume_db: float) -> CprTrackBuilder:
         self._volume_db = _req_db_float(volume_db, "volume_db")
@@ -1058,6 +1410,7 @@ class CprTrackBuilder:
         output_arrangements: Sequence[Sequence[int]] = (),
         audio_component: bytes = b"",
         edit_controller: bytes = b"",
+        bypass_tag: int | None = None,
     ) -> CprTrackBuilder:
         """Append one VST3 insert slot (0..15) to this audio track."""
         self._inserts.append(
@@ -1073,6 +1426,7 @@ class CprTrackBuilder:
                     output_arrangements=_coerce_arrangements(output_arrangements, "output_arrangements"),
                     audio_component=_coerce_state_bytes(audio_component, "audio_component"),
                     edit_controller=_coerce_state_bytes(edit_controller, "edit_controller"),
+                    bypass_tag=bypass_tag,
                 )
             )
         )
@@ -1147,6 +1501,29 @@ class CprTrackBuilder:
         )
         return self
 
+    def add_automation(self, lane: CprAutomationLaneSpec) -> CprTrackBuilder:
+        """Append one automation lane to this audio track."""
+        self._automation_lanes.append(_validate_auto_lane_spec(lane))
+        return self
+
+    def set_automation_expanded(self, expanded: bool) -> CprTrackBuilder:
+        """Set whether this audio track opens with its automation subtracks expanded."""
+        self._automation_expanded = _req_bool(expanded, "automation_expanded")
+        return self
+
+    def set_height(
+        self,
+        *,
+        height_rows: float | int | None = None,
+        height_px: int | None = None,
+    ) -> CprTrackBuilder:
+        """Set this audio track's vertical row height (``0.5`` or whole ``>= 1`` rows, or pixels)."""
+        h_px = _resolve_builder_height(height_rows, height_px, default_px=None)
+        if h_px is None:
+            raise CprValidationError("Specify either height_rows or height_px")
+        self._height_px = h_px
+        return self
+
     def to_request(self) -> OfflineAudioTrackRequest:
         return OfflineAudioTrackRequest(
             name=self._name,
@@ -1165,7 +1542,10 @@ class CprTrackBuilder:
             inserts=tuple(self._inserts),
             sends=tuple(self._sends),
             events=tuple(self._events),
+            automation_lanes=tuple(self._automation_lanes),
+            automation_expanded=self._automation_expanded,
             order=self._order,
+            height_px=self._height_px,
         )
 
 
@@ -1224,6 +1604,20 @@ class CprSessionBuilder:
         self._vca_faders: list[CprVcaBuilder] = []
         self._tracks: list[CprTrackBuilder] = []
         self._next_order: int = 0
+        self._zoom_left: float | None = None
+        self._zoom_right: float | None = None
+        self._zoom_factor: float | None = None
+
+    def set_window_zoom(
+        self,
+        *,
+        zoom_left: float | None = None,
+        zoom_right: float | None = None,
+        zoom_factor: float | None = None,
+    ) -> CprSessionBuilder:
+        """Set the opening Project window horizontal zoom (seconds left/right and seconds-per-pixel factor)."""
+        self._zoom_left, self._zoom_right, self._zoom_factor = _validate_zoom_triple(zoom_left, zoom_right, zoom_factor)
+        return self
 
     def _alloc_order(self, explicit: int | None) -> int:
         if explicit is not None:
@@ -1270,17 +1664,26 @@ class CprSessionBuilder:
         phase_invert: bool = False,
         muted: bool = False,
         inserts: Sequence[OfflineInsertSpec] = (),
+        automation_lanes: Sequence[CprAutomationLaneSpec] = (),
+        automation_expanded: bool = False,
     ) -> CprSessionBuilder:
-        """Configure ``Stereo Out`` master channel fader, pre-gain, mute, and VST3 inserts (zero-donor synthesis)."""
+        """Configure ``Stereo Out`` master channel fader, pre-gain, mute, inserts, and automation."""
         if isinstance(inserts, (str, bytes)) or not isinstance(inserts, Sequence):
             raise CprValidationError(f"master inserts must be a sequence of OfflineInsertSpec, got {inserts!r}")
+        if isinstance(automation_lanes, (str, bytes)) or not isinstance(automation_lanes, Sequence):
+            raise CprValidationError(
+                f"master automation_lanes must be a sequence of CprAutomationLaneSpec, got {automation_lanes!r}"
+            )
         validated_ins = tuple(_validate_insert_spec(ins) for ins in inserts)
+        validated_lanes = tuple(_validate_auto_lane_spec(lane) for lane in automation_lanes)
         self._master_channel = OfflineMasterChannelSpec(
             volume_db=_req_db_float(volume_db, "volume_db"),
             pre_gain_db=_req_float(pre_gain_db, "pre_gain_db"),
             phase_invert=_req_bool(phase_invert, "phase_invert"),
             muted=_req_bool(muted, "muted"),
             inserts=validated_ins,
+            automation_lanes=validated_lanes,
+            automation_expanded=_req_bool(automation_expanded, "automation_expanded"),
         )
         return self
 
@@ -1292,6 +1695,8 @@ class CprSessionBuilder:
         color_index: int | None = None,
         expanded: bool = True,
         order: int | None = None,
+        height_rows: float | int | None = None,
+        height_px: int | None = None,
     ) -> str:
         """Add a Folder Track and return its slash-delimited folder path for child assignment."""
         clean = name.strip() if isinstance(name, str) else ""
@@ -1301,6 +1706,8 @@ class CprSessionBuilder:
             raise CprValidationError(f"Folder name {name!r} cannot contain '/'")
         if parent is not None and not isinstance(parent, str):
             raise CprValidationError(f"Folder parent must be a string or None, got {parent!r}")
+        h_px = _resolve_builder_height(height_rows, height_px)
+        assert h_px is not None
         clean_parent = parent.strip() if parent else None
         self._folders.append(
             OfflineFolderRequest(
@@ -1309,6 +1716,7 @@ class CprSessionBuilder:
                 color_index=color_index,
                 expanded=_req_bool(expanded, "expanded"),
                 order=self._alloc_order(order),
+                height_px=h_px,
             )
         )
         return f"{clean_parent}/{clean}" if clean_parent else clean
@@ -1330,6 +1738,8 @@ class CprSessionBuilder:
         color_index: int | None = None,
         vca_group: str | None = None,
         order: int | None = None,
+        height_rows: float | int | None = None,
+        height_px: int | None = None,
     ) -> CprBusBuilder:
         """Add a Mono or Stereo Group Channel (``Type=2``) and return its fluent :class:`CprBusBuilder`."""
         if not isinstance(name, str) or not name.strip():
@@ -1337,6 +1747,8 @@ class CprSessionBuilder:
         validate_volume_db(volume_db)
         validate_pre_gain_db(pre_gain_db)
         validate_pan(pan)
+        h_px = _resolve_builder_height(height_rows, height_px)
+        assert h_px is not None
         bb = CprBusBuilder(
             OfflineGroupChannelRequest(
                 name=name,
@@ -1353,6 +1765,7 @@ class CprSessionBuilder:
                 color_index=color_index,
                 vca_group=vca_group,
                 order=self._alloc_order(order),
+                height_px=h_px,
             )
         )
         self._group_channels.append(bb)
@@ -1374,6 +1787,8 @@ class CprSessionBuilder:
         color_index: int | None = None,
         vca_group: str | None = None,
         order: int | None = None,
+        height_rows: float | int | None = None,
+        height_px: int | None = None,
     ) -> CprBusBuilder:
         """Add a Mono or Stereo FX Channel (``Type=6``) and return its fluent :class:`CprBusBuilder`."""
         if not isinstance(name, str) or not name.strip():
@@ -1381,6 +1796,8 @@ class CprSessionBuilder:
         validate_volume_db(volume_db)
         validate_pre_gain_db(pre_gain_db)
         validate_pan(pan)
+        h_px = _resolve_builder_height(height_rows, height_px)
+        assert h_px is not None
         bb = CprBusBuilder(
             OfflineFxChannelRequest(
                 name=name,
@@ -1396,6 +1813,7 @@ class CprSessionBuilder:
                 color_index=color_index,
                 vca_group=vca_group,
                 order=self._alloc_order(order),
+                height_px=h_px,
             )
         )
         self._fx_channels.append(bb)
@@ -1412,11 +1830,15 @@ class CprSessionBuilder:
         color_index: int | None = None,
         vca_group: str | None = None,
         order: int | None = None,
+        height_rows: float | int | None = None,
+        height_px: int | None = None,
     ) -> CprVcaBuilder:
         """Add a VCA Fader Track (``Type=19``) and return its fluent :class:`CprVcaBuilder`."""
         if not isinstance(name, str) or not name.strip():
             raise CprValidationError(f"VCA fader name must be non-empty, got {name!r}")
         validate_volume_db(volume_db)
+        h_px = _resolve_builder_height(height_rows, height_px)
+        assert h_px is not None
         vb = CprVcaBuilder(
             OfflineVcaFaderRequest(
                 name=name,
@@ -1427,6 +1849,7 @@ class CprSessionBuilder:
                 color_index=color_index,
                 vca_group=vca_group,
                 order=self._alloc_order(order),
+                height_px=h_px,
             )
         )
         self._vca_faders.append(vb)
@@ -1449,6 +1872,8 @@ class CprSessionBuilder:
         color_index: int | None = None,
         vca_group: str | None = None,
         order: int | None = None,
+        height_rows: float | int | None = None,
+        height_px: int | None = None,
     ) -> CprTrackBuilder:
         """Add a Mono or Stereo Audio Track and return its fluent :class:`CprTrackBuilder`."""
         if not isinstance(name, str) or not name.strip():
@@ -1456,6 +1881,8 @@ class CprSessionBuilder:
         validate_volume_db(volume_db)
         validate_pre_gain_db(pre_gain_db)
         validate_pan(pan)
+        h_px = _resolve_builder_height(height_rows, height_px)
+        assert h_px is not None
         tb = CprTrackBuilder(
             OfflineAudioTrackRequest(
                 name=name,
@@ -1472,6 +1899,7 @@ class CprSessionBuilder:
                 color_index=color_index,
                 vca_group=vca_group,
                 order=self._alloc_order(order),
+                height_px=h_px,
             )
         )
         self._tracks.append(tb)
@@ -1506,6 +1934,9 @@ class CprSessionBuilder:
             tracks=tuple(t.to_request() for t in self._tracks),
             initial_view=eff_view,
             deselect_tracks=eff_desel,
+            zoom_left=self._zoom_left,
+            zoom_right=self._zoom_right,
+            zoom_factor=self._zoom_factor,
         )
 
     @classmethod
@@ -1551,6 +1982,9 @@ class CprSessionBuilder:
         b._vca_faders.extend(CprVcaBuilder(_with_order(v)) for v in spec.vca_faders)
         b._tracks.extend(CprTrackBuilder(_with_order(t)) for t in spec.tracks)
         b._next_order = next_ord
+        b._zoom_left = spec.zoom_left
+        b._zoom_right = spec.zoom_right
+        b._zoom_factor = spec.zoom_factor
         return b
 
     def build_bytes(

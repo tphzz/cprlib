@@ -48,6 +48,7 @@ class ArchRelocationOp:
     child_count_delta: int = 0
     extra_track_map_entries: tuple[tuple[int, int], ...] = ()
     class_remaps: tuple[tuple[int, int], ...] = ()
+    ref_remaps: tuple[tuple[int, int], ...] = ()
 
 
 def encode_arch_bom(text: str) -> bytes:
@@ -101,7 +102,11 @@ def collect_archive_objects(
     limit = total - 16
     iv_idx = 0
     n_iv = len(skip_inline)
+    lane_tail_s, lane_tail_e = total, total
     while pos <= limit:
+        if lane_tail_s <= pos < lane_tail_e:
+            pos = lane_tail_e
+            continue
         pos, seg_limit, iv_idx = _next_unskipped_window(pos, limit, skip_inline, iv_idx, width=16)
         if pos > limit:
             break
@@ -112,6 +117,9 @@ def collect_archive_objects(
                 iv_idx += 1
                 continue
             break
+        if lane_tail_s <= hit < lane_tail_e:
+            pos = lane_tail_e
+            continue
         pos = hit
         target = struct.unpack_from(">Q", arr, pos)[0] & 0x7FFFFFFFFFFFFFFF
         if target in ct_targets and target < pos:
@@ -124,10 +132,15 @@ def collect_archive_objects(
                 if oh.class_name in _OPAQUE_RECORD_CLASSES or oh.class_name in _SCALAR_CLASSREF_SKIP_CLASSES:
                     pos = oh.end_offset
                     continue
-                if oh.class_name == "VolumeCurveEvent":
+                if oh.class_name in ("VolumeCurveEvent", "MParamEvent"):
                     pos = min(oh.payload_offset + 18, oh.end_offset)
                     continue
                 if oh.class_name == "MAudioEvent":
+                    pos = min(oh.payload_offset + 26, oh.end_offset)
+                    continue
+                if oh.class_name == "MAutomationTrackEvent":
+                    if oh.end_offset - oh.payload_offset >= 56:
+                        lane_tail_s, lane_tail_e = oh.end_offset - 30, oh.end_offset
                     pos = min(oh.payload_offset + 26, oh.end_offset)
                     continue
                 pos += 16
@@ -316,10 +329,14 @@ def _collect_classref_skip_intervals(objs: dict[int, ArchObjectSpan]) -> list[tu
             continue
         if span.class_name in _OPAQUE_RECORD_CLASSES or span.class_name in _SCALAR_CLASSREF_SKIP_CLASSES:
             raw.append((span.payload_offset, span.end_offset))
-        elif span.class_name == "VolumeCurveEvent":
+        elif span.class_name in ("VolumeCurveEvent", "MParamEvent"):
             raw.append((span.payload_offset, min(span.payload_offset + 18, span.end_offset)))
         elif span.class_name == "MAudioEvent":
             raw.append((span.payload_offset, min(span.payload_offset + 26, span.end_offset)))
+        elif span.class_name == "MAutomationTrackEvent":
+            raw.append((span.payload_offset, min(span.payload_offset + 26, span.end_offset)))
+            if span.end_offset - span.payload_offset >= 56:
+                raw.append((span.end_offset - 30, span.end_offset))
     return _merge_intervals(raw)
 
 
@@ -349,6 +366,12 @@ def _collect_backref_skip_intervals(
             raw.append((span.payload_offset, span.end_offset))
         elif span.class_name == "MAudioEvent" and span.end_offset - span.payload_offset >= 26:
             raw.append((span.payload_offset, span.payload_offset + 26))
+        elif span.class_name == "MParamEvent" and span.end_offset - span.payload_offset >= 18:
+            raw.append((span.payload_offset, span.payload_offset + 18))
+        elif span.class_name == "MAutomationTrackEvent" and span.end_offset - span.payload_offset >= 26:
+            raw.append((span.payload_offset, span.payload_offset + 26))
+            if span.end_offset - span.payload_offset >= 56:
+                raw.append((span.end_offset - 30, span.end_offset))
     return _merge_intervals(raw)
 
 
@@ -365,7 +388,11 @@ def _bom_pair_ref_offsets(arr: bytes, span: ArchObjectSpan) -> tuple[int, ...]:
     return ()
 
 
-def _structural_ref_offsets_for_span(arr: bytes, span: ArchObjectSpan) -> tuple[int, ...]:
+def _structural_ref_offsets_for_span(
+    arr: bytes,
+    span: ArchObjectSpan,
+    class_table: dict[int, tuple[str, int]],
+) -> tuple[int, ...]:
     plen = span.end_offset - span.payload_offset
     cname = span.class_name
     if cname in ("GTreeEntry", "AudioCluster", "AClusterSegment") and plen >= 8:
@@ -376,8 +403,19 @@ def _structural_ref_offsets_for_span(arr: bytes, span: ArchObjectSpan) -> tuple[
         return (span.payload_offset + 26,)
     if cname == "VolumeCurveDataNode" and plen >= 24:
         return (span.payload_offset + 8, span.payload_offset + 16)
-    if cname in ("MListNode", "MAutomationNode", "PAudioClip"):
+    if cname in ("MListNode", "MAutoListNode", "PAudioClip"):
         return _bom_pair_ref_offsets(arr, span)
+    if cname == "MAutomationNode":
+        refs = list(_bom_pair_ref_offsets(arr, span))
+        if plen >= 10 and arr[span.end_offset - 10 : span.end_offset - 6] == _BACKREF_PREFIX:
+            refs.append(span.end_offset - 10)
+        return tuple(refs)
+    if cname == "MAutomationTrackEvent" and plen >= 38:
+        al = read_archive_object_header(arr, span.payload_offset + 26, class_table, limit=span.end_offset)
+        if al is not None and al.class_name == "MAutoListNode" and al.end_offset + 12 <= span.end_offset:
+            if arr[al.end_offset + 4 : al.end_offset + 8] == _BACKREF_PREFIX:
+                return (al.end_offset + 4,)
+        return ()
     if cname == "MFolderTrack" and plen >= 14:
         hits: list[int] = []
         pos = span.payload_offset
@@ -397,9 +435,10 @@ def _collect_structural_backrefs(
     objs: dict[int, ArchObjectSpan],
     start: int,
     end: int,
-) -> tuple[dict[int, int], tuple[int, int]]:
+    ref_remaps: dict[int, int],
+) -> tuple[dict[int, tuple[int, bool]], tuple[int, int]]:
     """Collect exact known back-ref positions (Track-ID map, Pool, AudioCluster/File/Segment, events, nodes)."""
-    exact: dict[int, int] = {}
+    exact: dict[int, tuple[int, bool]] = {}
     obj_refs = set(objs.keys())
     map_range = (len(arr), len(arr))
 
@@ -410,25 +449,31 @@ def _collect_structural_backrefs(
             pos = map_off + 4 + idx * 10
             if pos >= end and ref in obj_refs:
                 if start <= ref < end:
-                    raise CprCorruptFileError(f"Splice deletes tracked object at 0x{ref:x} referenced in Track-ID map")
-                if ref >= end:
-                    exact[pos] = ref
+                    if ref in ref_remaps:
+                        exact[pos] = (ref_remaps[ref], True)
+                    else:
+                        raise CprCorruptFileError(f"Splice deletes tracked object at 0x{ref:x} referenced in Track-ID map")
+                elif ref >= end:
+                    exact[pos] = (ref, False)
     except CprNotFoundError:
         pass
 
     for span in objs.values():
         if span.end_offset <= end:
             continue
-        for pos in _structural_ref_offsets_for_span(arr, span):
+        for pos in _structural_ref_offsets_for_span(arr, span, class_table):
             if pos >= end and pos + 8 <= len(arr):
                 val = struct.unpack_from(">Q", arr, pos)[0]
                 if val in obj_refs and val < pos:
                     if start <= val < end:
-                        raise CprCorruptFileError(
-                            f"Splice deletes {objs[val].class_name!r} at 0x{val:x} referenced by {span.class_name!r}"
-                        )
-                    if val >= end:
-                        exact[pos] = val
+                        if val in ref_remaps:
+                            exact[pos] = (ref_remaps[val], True)
+                        else:
+                            raise CprCorruptFileError(
+                                f"Splice deletes {objs[val].class_name!r} at 0x{val:x} referenced by {span.class_name!r}"
+                            )
+                    elif val >= end:
+                        exact[pos] = (val, False)
     return exact, map_range
 
 
@@ -496,11 +541,13 @@ def _collect_relocation_sites(
     start: int,
     end: int,
     class_remaps: Sequence[tuple[int, int]] = (),
-) -> tuple[list[tuple[int, int, bool]], list[tuple[int, int]]]:
+    ref_remaps: Sequence[tuple[int, int]] = (),
+) -> tuple[list[tuple[int, int, bool]], list[tuple[int, int, bool]]]:
     opaque = _collect_opaque_intervals(objs)
     classref_skip = _collect_classref_skip_intervals(objs)
     classref_sites = _collect_classref_sites(arr, class_table, classref_skip, start, end, dict(class_remaps))
-    exact_refs, map_range = _collect_structural_backrefs(arr, class_table, objs, start, end)
+    ref_remap_map = dict(ref_remaps)
+    exact_refs, map_range = _collect_structural_backrefs(arr, class_table, objs, start, end, ref_remap_map)
     skip_base = _collect_backref_skip_intervals(objs, opaque, map_range)
     skip_for_backrefs = _merge_intervals([*skip_base, *((p, p + 8) for p in exact_refs)])
     obj_refs = set(objs.keys())
@@ -536,15 +583,18 @@ def _collect_relocation_sites(
                 pos += 1
                 continue
             if start <= val < end:
-                raise CprCorruptFileError(
-                    f"Splice deletes {objs[val].class_name!r} at 0x{val:x} referenced from 0x{pos:x}"
-                )
-            if val >= end:
-                exact_refs[pos] = val
+                if val in ref_remap_map:
+                    exact_refs[pos] = (ref_remap_map[val], True)
+                else:
+                    raise CprCorruptFileError(
+                        f"Splice deletes {objs[val].class_name!r} at 0x{val:x} referenced from 0x{pos:x}"
+                    )
+            elif val >= end:
+                exact_refs[pos] = (val, False)
             pos += 8
             continue
         pos += 1
-    return classref_sites, sorted(exact_refs.items())
+    return classref_sites, [(p, r, m) for p, (r, m) in sorted(exact_refs.items())]
 
 
 def _prepare_track_map_append(
@@ -594,7 +644,7 @@ def splice_arrangement_bytes(arr: bytes, op: ArchRelocationOp) -> bytes:
     delta = len(op.replacement) - (op.end - op.start)
     enclosing = _find_enclosing_size_offsets(objs, op.start, op.end, op.target_container_ref)
     classref_sites, backref_sites = _collect_relocation_sites(
-        arr, class_table, objs, op.start, op.end, op.class_remaps
+        arr, class_table, objs, op.start, op.end, op.class_remaps, op.ref_remaps
     )
 
     out = bytearray(arr[: op.start] + op.replacement + arr[op.end :])
@@ -620,8 +670,9 @@ def splice_arrangement_bytes(arr: bytes, op: ArchRelocationOp) -> bytes:
     for old_p, old_t, is_remap in classref_sites:
         new_target = old_t if is_remap else (old_t + delta)
         struct.pack_into(">Q", out, _map_pos(old_p), _CLASSREF_BIT | new_target)
-    for old_p, old_ref in backref_sites:
-        struct.pack_into(">Q", out, _map_pos(old_p), old_ref + delta)
+    for old_p, old_ref, is_remap in backref_sites:
+        new_ref = old_ref if is_remap else (old_ref + delta)
+        struct.pack_into(">Q", out, _map_pos(old_p), new_ref)
 
     result = bytes(out)
     if op.extra_track_map_entries:
@@ -829,7 +880,7 @@ def collect_all_archive_refs(
     for span in objs.values():
         if any(s <= span.header_offset and span.end_offset <= e for s, e in excl):
             continue
-        for pos in _structural_ref_offsets_for_span(arr, span):
+        for pos in _structural_ref_offsets_for_span(arr, span, class_table):
             if pos + 8 <= len(arr) and not any(s <= pos < e for s, e in excl):
                 val = struct.unpack_from(">Q", arr, pos)[0]
                 if val in obj_refs and val < pos:
