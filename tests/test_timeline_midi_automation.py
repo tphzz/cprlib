@@ -361,3 +361,21 @@ def test_timeline_midi_automation_malformed_nan_and_bounds_safety() -> None:
     s_empty = CprSession.from_bytes(no_arr)
     assert extract_archive_timeline(no_arr, s_empty.header).tempo_events == ()
     assert extract_archive_midi_and_automation(no_arr, s_empty.header, ()) == ({}, {})
+
+
+def test_compact_midi_channel_voice_events_preserve_stream_alignment() -> None:
+    """All compact channel voice events (0xA0, 0xB0, 0xC0, 0xD0, 0xE0) share 14-byte header + prop bag."""
+    ev_bytes = (
+        b"\x90" + _make_midi_note_body(0.0, 480.0, 60, 100, ch=0)
+        + b"\xa0" + _make_midi_cc_body(120.0, 60, 80, ch=0)  # Poly Aftertouch
+        + b"\xc0" + _make_midi_cc_body(240.0, 42, 0, ch=0)   # Program Change
+        + b"\xd0" + _make_midi_cc_body(360.0, 96, 0, ch=0)   # Channel Pressure
+        + b"\xe0" + _make_midi_cc_body(480.0, 0, 127, ch=0)  # Pitch Bend
+        + b"\xb0" + _make_midi_cc_body(600.0, 11, 110, ch=0) # Expression CC
+        + b"\x90" + _make_midi_note_body(960.0, 480.0, 64, 95, ch=0)
+    )
+    data = _wrap_arrangement(_make_midi_track("Synth", "PartA", ev_bytes, 7), 1)
+    sess = CprSession.from_bytes(data, bpm=120.0, sample_rate=48000)
+    part = sess.track("Synth").midi_parts[0]
+    assert [n.pitch for n in part.notes] == [60, 64]
+    assert [(c.controller, c.value) for c in part.controllers] == [(11, 110)]

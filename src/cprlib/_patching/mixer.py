@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 import math
 import struct
 
@@ -95,20 +96,35 @@ def _validate_channel_selector(channel_name: str, channel_index: int | None) -> 
     return channel_name.strip()
 
 
-def verify_and_resolve_channel(
-    data: bytes,
-    channel_name: str,
-    channel_index: int | None,
-    caller: str,
-) -> tuple[int, str, tuple[CprRecord, ...]]:
-    clean_name = _validate_channel_selector(channel_name, channel_index)
+@dataclass(frozen=True)
+class ChannelMixerPatch:
+    """In-place mixer scalar/blob patch specification for one channel in :func:`patch_channels_mixer`."""
+
+    channel_name: str
+    channel_index: int | None = None
+    pre_gain_db: float | None = None
+    volume_db: float | None = None
+    phase_invert: bool | None = None
+    pan: float | None = None
+    output_bus_uid: int | None = None
+    input_bus_uid: int | None = None
+
+
+def _verify_cpr_for_mixer_patch(data: bytes, caller: str) -> None:
     header = parse_cpr_container(data, allow_legacy=False)
     if not header.is_64bit:
         raise CprUnsupportedVersionError(f"{caller} requires a 64-bit RIF2 Cubase 12+ project")
     pre_check = verify_cpr_container(data, allow_legacy=False)
     if not pre_check.ok:
         raise CprCorruptFileError(f"Source .cpr failed container verification: {'; '.join(pre_check.errors)}")
-    blocks = iter_channel_record_blocks(data)
+
+
+def _resolve_channel_from_blocks(
+    blocks: Sequence[tuple[int, str, tuple[CprRecord, ...]]],
+    channel_name: str,
+    channel_index: int | None,
+) -> tuple[int, str, tuple[CprRecord, ...]]:
+    clean_name = _validate_channel_selector(channel_name, channel_index)
     needle = clean_name.casefold()
     if channel_index is not None:
         if not blocks:
@@ -129,6 +145,17 @@ def verify_and_resolve_channel(
             f"Ambiguous channel name {channel_name!r} ({len(matches)} matches); pass channel_index to disambiguate"
         )
     return matches[0]
+
+
+def verify_and_resolve_channel(
+    data: bytes,
+    channel_name: str,
+    channel_index: int | None,
+    caller: str,
+) -> tuple[int, str, tuple[CprRecord, ...]]:
+    _validate_channel_selector(channel_name, channel_index)
+    _verify_cpr_for_mixer_patch(data, caller)
+    return _resolve_channel_from_blocks(iter_channel_record_blocks(data), channel_name, channel_index)
 
 
 def finalize_patched(buf: bytearray) -> bytes:
@@ -174,6 +201,111 @@ def _validate_bus_uid(uid: int, label: str) -> int:
     return uid
 
 
+def _validate_pre_gain_db(pre_gain_db: float) -> float:
+    if not isinstance(pre_gain_db, (int, float)) or isinstance(pre_gain_db, bool):
+        raise CprValidationError(f"pre_gain_db must be a real number, got {pre_gain_db!r}")
+    fval = float(pre_gain_db)
+    if not math.isfinite(fval) or abs(fval) > CPR_PRE_GAIN_MAX_DB:
+        raise CprValidationError(
+            f"pre_gain_db must be finite and within ±{CPR_PRE_GAIN_MAX_DB:.3f} dB, got {pre_gain_db!r}"
+        )
+    return fval
+
+
+def _validate_volume_db(volume_db: float) -> float:
+    if not isinstance(volume_db, (int, float)) or isinstance(volume_db, bool):
+        raise CprValidationError(f"volume_db must be a real number, got {volume_db!r}")
+    fval = float(volume_db)
+    if math.isnan(fval) or fval == math.inf or fval > CPR_VOLUME_MAX_DB:
+        raise CprValidationError(
+            f"volume_db must be <= +{CPR_VOLUME_MAX_DB:.1f} dB (or -inf), got {volume_db!r}"
+        )
+    return fval
+
+
+def _validate_pan(pan: float) -> float:
+    if not isinstance(pan, (int, float)) or isinstance(pan, bool):
+        raise CprValidationError(f"pan must be a real number, got {pan!r}")
+    fval = float(pan)
+    if not math.isfinite(fval) or not (-1.0 <= fval <= 1.0):
+        raise CprValidationError(f"pan must be finite and within [-1.0, 1.0], got {pan!r}")
+    return fval
+
+
+def _apply_routing_patch(
+    buf: bytearray,
+    resolved_name: str,
+    recs: tuple[CprRecord, ...],
+    out_uid: int | None,
+    in_uid: int | None,
+) -> None:
+    if out_uid is not None:
+        rec = _find_channel_nested_record(recs, "OutputBusValue", "Value", resolved_name)
+        patch_scalar_record(buf, rec, REC_TYPE_INT64, ">q", out_uid)
+    if in_uid is not None:
+        rec = _find_channel_nested_record(recs, "InputBusValue", "Value", resolved_name)
+        patch_scalar_record(buf, rec, REC_TYPE_INT64, ">q", in_uid)
+
+
+def _apply_pre_gain_patch(
+    buf: bytearray, data: bytes, resolved_name: str, recs: tuple[CprRecord, ...], fval: float,
+) -> None:
+    rec = _find_channel_nested_record(recs, "InputGain", "Value", resolved_name)
+    patch_scalar_record(buf, rec, REC_TYPE_FLOAT64, ">d", db_to_pre_gain_raw(fval))
+    _patch_input_filter_param(buf, data, recs, "input", fval)
+
+
+def _apply_phase_patch(
+    buf: bytearray, data: bytes, resolved_name: str, recs: tuple[CprRecord, ...], phase_invert: bool,
+) -> None:
+    rec = find_child(recs, "InputPhase")
+    if rec is None:
+        raise CprNotFoundError(f"Channel {resolved_name!r} has no 'InputPhase' record")
+    patch_scalar_record(buf, rec, REC_TYPE_INT64, ">q", 1 if phase_invert else 0)
+    _patch_input_filter_param(buf, data, recs, "phaseinvert", 1.0 if phase_invert else 0.0)
+
+
+def _apply_pan_patch(
+    buf: bytearray, data: bytes, resolved_name: str, recs: tuple[CprRecord, ...], fval: float,
+) -> None:
+    rec = _find_channel_nested_record(recs, "Panner", "audioComponent", resolved_name)
+    if rec.type_code != REC_TYPE_CONTAINER or rec.subtype_code != REC_SUBTYPE_BLOB or not isinstance(rec.value, bytes):
+        raise CprCorruptFileError(f"Channel {resolved_name!r} Panner/audioComponent is not a valid blob record")
+    blob_len = len(rec.value)
+    blob_start = rec.end_offset - blob_len
+    hdr_off = blob_start - 8
+    if hdr_off < rec.offset or struct.unpack_from(">HHI", data, hdr_off) != (
+        REC_TYPE_CONTAINER,
+        REC_SUBTYPE_BLOB,
+        blob_len,
+    ):
+        raise CprCorruptFileError(f"Invalid Panner/audioComponent blob framing at 0x{rec.offset:x}")
+    cur_blob = bytes(buf[blob_start : rec.end_offset])
+    if len(cur_blob) != _STANDARD_PANNER_BLOB_SIZE or panner_blob_to_pan(cur_blob) is None:
+        raise CprValidationError(
+            f"Channel {resolved_name!r} Panner/audioComponent ({len(cur_blob)} bytes) is not a supported 20-byte Standard Balance Panner blob"
+        )
+    buf[blob_start : rec.end_offset] = pan_to_panner_blob(fval, template_blob=cur_blob)
+
+
+def _apply_volume_patch(
+    buf: bytearray, resolved_name: str, recs: tuple[CprRecord, ...], fval: float,
+) -> None:
+    vol_rec = find_child(recs, "Volume")
+    vol_obj = child_object(vol_rec)
+    if vol_obj is None:
+        raise CprNotFoundError(f"Channel {resolved_name!r} has no 'Volume' record")
+    val_rec = find_child(vol_obj, "Value")
+    if val_rec is None:
+        raise CprNotFoundError(f"Channel {resolved_name!r} has no 'Volume/Value' record")
+    raw_val = db_to_raw_volume(fval)
+    anchor_val = -255.0 if (fval == -math.inf or raw_val == 0.0) else fval
+    patch_scalar_record(buf, val_rec, REC_TYPE_FLOAT64, ">d", raw_val)
+    anchor_rec = find_child(vol_obj, "AnchorValue")
+    if anchor_rec is not None and anchor_rec.type_code == REC_TYPE_FLOAT64:
+        patch_scalar_record(buf, anchor_rec, REC_TYPE_FLOAT64, ">d", anchor_val)
+
+
 def patch_channel_routing(
     data: bytes,
     channel_name: str,
@@ -189,12 +321,7 @@ def patch_channel_routing(
     in_uid = _validate_bus_uid(input_bus_uid, "input_bus_uid") if input_bus_uid is not None else None
     _off, resolved_name, recs = verify_and_resolve_channel(data, channel_name, channel_index, "patch_channel_routing")
     buf = bytearray(data)
-    if out_uid is not None:
-        rec = _find_channel_nested_record(recs, "OutputBusValue", "Value", resolved_name)
-        patch_scalar_record(buf, rec, REC_TYPE_INT64, ">q", out_uid)
-    if in_uid is not None:
-        rec = _find_channel_nested_record(recs, "InputBusValue", "Value", resolved_name)
-        patch_scalar_record(buf, rec, REC_TYPE_INT64, ">q", in_uid)
+    _apply_routing_patch(buf, resolved_name, recs, out_uid, in_uid)
     return finalize_patched(buf)
 
 
@@ -206,18 +333,10 @@ def patch_channel_pre_gain(
     channel_index: int | None = None,
 ) -> bytes:
     """Update a channel's ``InputGain/Value`` (Pre-Gain dB in ``±48.16 dB``) in-place."""
-    if not isinstance(pre_gain_db, (int, float)) or isinstance(pre_gain_db, bool):
-        raise CprValidationError(f"pre_gain_db must be a real number, got {pre_gain_db!r}")
-    fval = float(pre_gain_db)
-    if not math.isfinite(fval) or abs(fval) > CPR_PRE_GAIN_MAX_DB:
-        raise CprValidationError(
-            f"pre_gain_db must be finite and within ±{CPR_PRE_GAIN_MAX_DB:.3f} dB, got {pre_gain_db!r}"
-        )
+    fval = _validate_pre_gain_db(pre_gain_db)
     _off, resolved_name, recs = verify_and_resolve_channel(data, channel_name, channel_index, "patch_channel_pre_gain")
-    rec = _find_channel_nested_record(recs, "InputGain", "Value", resolved_name)
     buf = bytearray(data)
-    patch_scalar_record(buf, rec, REC_TYPE_FLOAT64, ">d", db_to_pre_gain_raw(fval))
-    _patch_input_filter_param(buf, data, recs, "input", fval)
+    _apply_pre_gain_patch(buf, data, resolved_name, recs, fval)
     return finalize_patched(buf)
 
 
@@ -232,12 +351,8 @@ def patch_channel_phase(
     if not isinstance(phase_invert, bool):
         raise CprValidationError(f"phase_invert must be a bool, got {phase_invert!r}")
     _off, resolved_name, recs = verify_and_resolve_channel(data, channel_name, channel_index, "patch_channel_phase")
-    rec = find_child(recs, "InputPhase")
-    if rec is None:
-        raise CprNotFoundError(f"Channel {resolved_name!r} has no 'InputPhase' record")
     buf = bytearray(data)
-    patch_scalar_record(buf, rec, REC_TYPE_INT64, ">q", 1 if phase_invert else 0)
-    _patch_input_filter_param(buf, data, recs, "phaseinvert", 1.0 if phase_invert else 0.0)
+    _apply_phase_patch(buf, data, resolved_name, recs, phase_invert)
     return finalize_patched(buf)
 
 
@@ -249,31 +364,10 @@ def patch_channel_pan(
     channel_index: int | None = None,
 ) -> bytes:
     """Update a channel's ``Panner/audioComponent`` balance pan (``[-1.0, +1.0]``) in-place."""
-    if not isinstance(pan, (int, float)) or isinstance(pan, bool):
-        raise CprValidationError(f"pan must be a real number, got {pan!r}")
-    fval = float(pan)
-    if not math.isfinite(fval) or not (-1.0 <= fval <= 1.0):
-        raise CprValidationError(f"pan must be finite and within [-1.0, 1.0], got {pan!r}")
+    fval = _validate_pan(pan)
     _off, resolved_name, recs = verify_and_resolve_channel(data, channel_name, channel_index, "patch_channel_pan")
-    rec = _find_channel_nested_record(recs, "Panner", "audioComponent", resolved_name)
-    if rec.type_code != REC_TYPE_CONTAINER or rec.subtype_code != REC_SUBTYPE_BLOB or not isinstance(rec.value, bytes):
-        raise CprCorruptFileError(f"Channel {resolved_name!r} Panner/audioComponent is not a valid blob record")
-    blob = rec.value
-    if len(blob) != _STANDARD_PANNER_BLOB_SIZE or panner_blob_to_pan(blob) is None:
-        raise CprValidationError(
-            f"Channel {resolved_name!r} Panner/audioComponent ({len(blob)} bytes) is not a supported 20-byte Standard Balance Panner blob"
-        )
-    blob_start = rec.end_offset - len(blob)
-    hdr_off = blob_start - 8
-    if hdr_off < rec.offset or struct.unpack_from(">HHI", data, hdr_off) != (
-        REC_TYPE_CONTAINER,
-        REC_SUBTYPE_BLOB,
-        len(blob),
-    ):
-        raise CprCorruptFileError(f"Invalid Panner/audioComponent blob framing at 0x{rec.offset:x}")
-    patched_blob = pan_to_panner_blob(fval, template_blob=blob)
     buf = bytearray(data)
-    buf[blob_start : rec.end_offset] = patched_blob
+    _apply_pan_patch(buf, data, resolved_name, recs, fval)
     return finalize_patched(buf)
 
 
@@ -285,28 +379,58 @@ def patch_channel_volume(
     channel_index: int | None = None,
 ) -> bytes:
     """Update a channel's ``Volume/Value`` (and ``Volume/AnchorValue`` if present) in-place."""
-    if not isinstance(volume_db, (int, float)) or isinstance(volume_db, bool):
-        raise CprValidationError(f"volume_db must be a real number, got {volume_db!r}")
-    fval = float(volume_db)
-    if math.isnan(fval) or fval == math.inf or fval > CPR_VOLUME_MAX_DB:
-        raise CprValidationError(
-            f"volume_db must be <= +{CPR_VOLUME_MAX_DB:.1f} dB (or -inf), got {volume_db!r}"
-        )
+    fval = _validate_volume_db(volume_db)
     _off, resolved_name, recs = verify_and_resolve_channel(data, channel_name, channel_index, "patch_channel_volume")
-    vol_rec = find_child(recs, "Volume")
-    vol_obj = child_object(vol_rec)
-    if vol_obj is None:
-        raise CprNotFoundError(f"Channel {resolved_name!r} has no 'Volume' record")
-    val_rec = find_child(vol_obj, "Value")
-    if val_rec is None:
-        raise CprNotFoundError(f"Channel {resolved_name!r} has no 'Volume/Value' record")
-    raw_val = db_to_raw_volume(fval)
-    anchor_val = -255.0 if (fval == -math.inf or raw_val == 0.0) else fval
     buf = bytearray(data)
-    patch_scalar_record(buf, val_rec, REC_TYPE_FLOAT64, ">d", raw_val)
-    anchor_rec = find_child(vol_obj, "AnchorValue")
-    if anchor_rec is not None and anchor_rec.type_code == REC_TYPE_FLOAT64:
-        patch_scalar_record(buf, anchor_rec, REC_TYPE_FLOAT64, ">d", anchor_val)
+    _apply_volume_patch(buf, resolved_name, recs, fval)
+    return finalize_patched(buf)
+
+
+def _validate_batch_mixer_patch(
+    patch: ChannelMixerPatch,
+    blocks: Sequence[tuple[int, str, tuple[CprRecord, ...]]],
+) -> tuple[str, tuple[CprRecord, ...], float | None, float | None, bool | None, float | None, int | None, int | None]:
+    if not isinstance(patch, ChannelMixerPatch):
+        raise CprValidationError(f"Expected ChannelMixerPatch, got {type(patch).__name__}")
+    if (
+        patch.pre_gain_db is None
+        and patch.volume_db is None
+        and patch.phase_invert is None
+        and patch.pan is None
+        and patch.output_bus_uid is None
+        and patch.input_bus_uid is None
+    ):
+        raise CprValidationError(f"ChannelMixerPatch for {patch.channel_name!r} specifies no fields to update")
+    pre_val = _validate_pre_gain_db(patch.pre_gain_db) if patch.pre_gain_db is not None else None
+    vol_val = _validate_volume_db(patch.volume_db) if patch.volume_db is not None else None
+    if patch.phase_invert is not None and not isinstance(patch.phase_invert, bool):
+        raise CprValidationError(f"phase_invert must be a bool, got {patch.phase_invert!r}")
+    pan_val = _validate_pan(patch.pan) if patch.pan is not None else None
+    out_uid = _validate_bus_uid(patch.output_bus_uid, "output_bus_uid") if patch.output_bus_uid is not None else None
+    in_uid = _validate_bus_uid(patch.input_bus_uid, "input_bus_uid") if patch.input_bus_uid is not None else None
+    _off, resolved_name, recs = _resolve_channel_from_blocks(blocks, patch.channel_name, patch.channel_index)
+    return resolved_name, recs, pre_val, vol_val, patch.phase_invert, pan_val, out_uid, in_uid
+
+
+def patch_channels_mixer(data: bytes, patches: Sequence[ChannelMixerPatch]) -> bytes:
+    """Apply a batch of fixed-size in-place mixer channel updates in a single container parse pass."""
+    _verify_cpr_for_mixer_patch(data, "patch_channels_mixer")
+    if not patches:
+        return data
+    blocks = iter_channel_record_blocks(data)
+    staged = [_validate_batch_mixer_patch(p, blocks) for p in patches]
+    buf = bytearray(data)
+    for resolved_name, recs, pre_val, vol_val, phase_val, pan_val, out_uid, in_uid in staged:
+        if out_uid is not None or in_uid is not None:
+            _apply_routing_patch(buf, resolved_name, recs, out_uid, in_uid)
+        if pre_val is not None:
+            _apply_pre_gain_patch(buf, data, resolved_name, recs, pre_val)
+        if phase_val is not None:
+            _apply_phase_patch(buf, data, resolved_name, recs, phase_val)
+        if pan_val is not None:
+            _apply_pan_patch(buf, data, resolved_name, recs, pan_val)
+        if vol_val is not None:
+            _apply_volume_patch(buf, resolved_name, recs, vol_val)
     return finalize_patched(buf)
 
 
@@ -536,3 +660,114 @@ def patch_devices_channel_links(devices_payload: bytes, link_groups: Sequence[Li
     out = bytearray(devices_payload[: mixer_rec.offset] + new_mixer_bytes + devices_payload[mixer_rec.end_offset :])
     struct.pack_into(">Q", out, body_len_off, new_body_len)
     return bytes(out)
+
+
+def remove_devices_channel_links(
+    devices_payload: bytes,
+    group_ids: Sequence[str],
+) -> tuple[bytes, tuple[str, ...]]:
+    """Remove *group_ids* from ``Devices -> Mixer -> ChannelLink/groups`` and return ``(payload, removed_ids)``."""
+    if isinstance(group_ids, (str, bytes, bytearray)):
+        raise CprValidationError("group_ids must be a sequence of group ID strings, not a bare string/bytes")
+    target_ids: set[str] = set()
+    for gid in group_ids:
+        if not isinstance(gid, str):
+            raise CprValidationError(f"group_ids entries must be str, got {type(gid).__name__}")
+        cleaned = gid.strip()
+        if cleaned:
+            target_ids.add(cleaned)
+    if not target_ids:
+        return devices_payload, ()
+    fa = read_archive_object_header(devices_payload, 0, {})
+    if fa is None or fa.class_name != "FAttributes" or fa.payload_size < 4 or fa.end_offset > len(devices_payload):
+        return devices_payload, ()
+    body_len_off = fa.payload_offset - 8
+    recs, stop_off, trunc_err = parse_record_sequence(devices_payload, fa.payload_offset + 4, fa.end_offset)
+    mixer_rec = find_child(recs, "Mixer")
+    if mixer_rec is None or mixer_rec.subtype_code != REC_SUBTYPE_OBJECT or not isinstance(mixer_rec.value, tuple):
+        return devices_payload, ()
+    if trunc_err is not None and mixer_rec.end_offset > stop_off:
+        raise CprCorruptFileError(f"Devices Mixer record truncated: {trunc_err}")
+
+    existing_groups, _existing_ids, extra_cl_children, other_children = _extract_existing_channel_links(mixer_rec.value)
+    kept_groups: list[tuple[CprRecord, ...]] = []
+    removed_ids: list[str] = []
+    for grp in existing_groups:
+        id_rec = find_child(grp, "id")
+        gid = id_rec.value.strip() if (id_rec is not None and isinstance(id_rec.value, str)) else ""
+        if gid and gid in target_ids:
+            removed_ids.append(gid)
+        else:
+            kept_groups.append(grp)
+    if not removed_ids:
+        return devices_payload, ()
+
+    cl_rec = rec_obj("ChannelLink", (*extra_cl_children, rec_record_arr("groups", kept_groups)))
+    new_mixer = rec_obj("Mixer", (*other_children, rec_i64("ChannelLinkVersion", 1), cl_rec))
+    new_mixer_bytes = serialize_record(new_mixer)
+    delta = len(new_mixer_bytes) - (mixer_rec.end_offset - mixer_rec.offset)
+    new_body_len = fa.payload_size + delta
+    if new_body_len < 4:
+        raise CprCorruptFileError(f"Patched Devices FAttributes body length {new_body_len} is invalid")
+    out = bytearray(devices_payload[: mixer_rec.offset] + new_mixer_bytes + devices_payload[mixer_rec.end_offset :])
+    struct.pack_into(">Q", out, body_len_off, new_body_len)
+    return bytes(out), tuple(removed_ids)
+
+
+def _clear_slot_array_bus_refs(
+    buf: bytearray,
+    slot_rec: CprRecord | None,
+    deleted_uids: frozenset[int],
+) -> bool:
+    if (
+        slot_rec is None
+        or slot_rec.type_code != REC_TYPE_CONTAINER
+        or slot_rec.subtype_code != REC_SUBTYPE_RECORD_ARRAY
+        or not isinstance(slot_rec.value, tuple)
+    ):
+        return False
+    changed = False
+    for slot_group in slot_rec.value:
+        out_obj = child_object(find_child(slot_group, "Output"))
+        val_rec = find_child(out_obj, "Value") if out_obj is not None else None
+        if val_rec is not None and val_rec.type_code == REC_TYPE_INT64 and isinstance(val_rec.value, int):
+            if val_rec.value in deleted_uids:
+                patch_scalar_record(buf, val_rec, REC_TYPE_INT64, ">q", 0)
+                for flag_name in ("On", "OldOn"):
+                    flag_rec = find_child(slot_group, flag_name)
+                    if flag_rec is not None and flag_rec.type_code == REC_TYPE_INT64:
+                        patch_scalar_record(buf, flag_rec, REC_TYPE_INT64, ">q", 0)
+                changed = True
+    return changed
+
+
+def clear_dangling_bus_refs(
+    data: bytes,
+    deleted_bus_uids: frozenset[int],
+    *,
+    skip_channel_indices: frozenset[int] = frozenset(),
+) -> bytes:
+    """In-place clear primary Output, Send, and Direct Routing slots targeting *deleted_bus_uids*."""
+    if not deleted_bus_uids:
+        return data
+    header = parse_cpr_container(data, allow_legacy=False)
+    if not header.is_64bit:
+        return data
+    blocks = iter_channel_record_blocks(data)
+    buf = bytearray(data)
+    changed = False
+    for ch_idx, (_offset, _name, recs) in enumerate(blocks):
+        if ch_idx in skip_channel_indices:
+            continue
+        out_obj = child_object(find_child(recs, "OutputBusValue"))
+        out_val = find_child(out_obj, "Value") if out_obj is not None else None
+        if out_val is not None and out_val.type_code == REC_TYPE_INT64 and isinstance(out_val.value, int):
+            if out_val.value in deleted_bus_uids:
+                patch_scalar_record(buf, out_val, REC_TYPE_INT64, ">q", 0)
+                changed = True
+        for folder_name in ("SendFolder", "directRoutingFolder"):
+            folder_obj = child_object(find_child(recs, folder_name))
+            slot_rec = find_child(folder_obj, "Slot") if folder_obj is not None else None
+            if _clear_slot_array_bus_refs(buf, slot_rec, deleted_bus_uids):
+                changed = True
+    return bytes(buf) if changed else data

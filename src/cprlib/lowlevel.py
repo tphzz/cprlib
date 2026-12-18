@@ -26,6 +26,7 @@ from ._core.models import (
     CprInsert,
     CprLinkGroup,
     CprPreFilter,
+    CprPruneResult,
     CprRecord,
     CprRelinkEntry,
     CprRelinkReport,
@@ -111,10 +112,13 @@ from ._parsing.window_view import (
     scan_window_layouts_section,
 )
 from ._patching.document import CprBuffer, replace_section_payload
-from ._patching.mixer import patch_devices_channel_links
+from ._patching.mixer import clear_dangling_bus_refs, patch_devices_channel_links, remove_devices_channel_links
+from ._patching.window_view import prune_layout_track_ids
 from ._writing.archive import (
     ArchObjectSpan,
+    ArchRefIndex,
     ArchRelocationOp,
+    collect_all_archive_refs,
     collect_archive_objects,
     encode_arch_bom,
     encode_arch_classref,
@@ -126,6 +130,7 @@ from ._writing.archive import (
     locate_track_id_map,
     splice_arrangement_bytes,
 )
+from ._writing.archive_delete import delete_arrangement_subtrees, promote_inline_class
 from ._writing.blueprints import (
     DEFAULT_EVENT_COLORS,
     ArchClassContext,
@@ -177,6 +182,7 @@ from ._writing.skeleton import create_blank_cpr_bytes
 __all__ = [
     "ArchClassContext",
     "ArchObjectSpan",
+    "ArchRefIndex",
     "ArchRelocationOp",
     "ArchiveEventSpan",
     "ArchiveFolderSpan",
@@ -197,6 +203,7 @@ __all__ = [
     "CprInsert",
     "CprLinkGroup",
     "CprPreFilter",
+    "CprPruneResult",
     "CprRecord",
     "CprRelinkEntry",
     "CprRelinkReport",
@@ -247,6 +254,8 @@ __all__ = [
     "child_object",
     "child_string",
     "classify_vst3_state_blob",
+    "clear_dangling_bus_refs",
+    "collect_all_archive_refs",
     "collect_archive_objects",
     "create_blank_cpr_bytes",
     "decode_bom_string_before",
@@ -254,6 +263,7 @@ __all__ = [
     "decode_steinberg_param_table",
     "decode_trackcontrol_vst3_state",
     "decode_vstw_bank_header",
+    "delete_arrangement_subtrees",
     "detect_bpm",
     "detect_event_classref",
     "encode_arch_bom",
@@ -300,11 +310,14 @@ __all__ = [
     "parse_record_sequence",
     "patch_devices_channel_links",
     "patch_steinberg_param_table_bytes",
+    "promote_inline_class",
+    "prune_layout_track_ids",
     "read_archive_object_header",
     "read_bytes_file",
     "rebuild_rif2_container",
     "record_to_dict",
     "register_plugin_decoder",
+    "remove_devices_channel_links",
     "replace_section_payload",
     "resolve_class_context_before",
     "scan_archive_structure",

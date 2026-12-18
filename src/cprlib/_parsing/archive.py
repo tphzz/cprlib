@@ -50,6 +50,8 @@ class ArchiveFolderSpan:
     abs_list_end_offset: int
     selected: bool
     group_track_ref: int | None = None
+    abs_header_offset: int | None = None
+    parent_count_abs_offset: int | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,8 @@ class ArchiveTrackSpan:
     selected: bool
     color_index: int | None
     braf_value_abs_offset: int | None
+    abs_header_offset: int | None = None
+    parent_count_abs_offset: int | None = None
 
 
 @dataclass(frozen=True)
@@ -212,6 +216,7 @@ def _append_track_span(
     chdr: ArchiveObjectHeader,
     next_path: tuple[str, ...],
     is_sys: bool,
+    parent_count_abs: int,
 ) -> None:
     tname, selected, color_idx, braf_abs = _parse_track_node_meta(
         ctx.buf, chdr.payload_offset, chdr.end_offset, ctx.class_table, ctx.base_abs
@@ -229,6 +234,8 @@ def _append_track_span(
             selected=selected,
             color_index=color_idx,
             braf_value_abs_offset=braf_abs,
+            abs_header_offset=ctx.base_abs + chdr.header_offset,
+            parent_count_abs_offset=parent_count_abs,
         )
     )
 
@@ -241,6 +248,7 @@ def _walk_tracklist(
     *,
     parent_is_system: bool = False,
     folder_hdr: ArchiveObjectHeader | None = None,
+    parent_count_abs: int | None = None,
     depth: int = 0,
 ) -> None:
     if depth > _MAX_ARCHIVE_DEPTH:
@@ -254,6 +262,7 @@ def _walk_tracklist(
         _u1, _f1, _u2, count = reader.u32(), reader.f64(), reader.u16(), reader.u32()
     except CprCorruptFileError:
         return
+    this_count_abs = ctx.base_abs + reader.pos - 4
 
     is_sys = parent_is_system
     has_grp = False
@@ -274,6 +283,8 @@ def _walk_tracklist(
                 abs_list_end_offset=ctx.base_abs + hdr.end_offset,
                 selected=bool(struct.unpack_from(">H", ctx.buf, folder_hdr.payload_offset)[0]),
                 group_track_ref=bag.group_track_ref,
+                abs_header_offset=ctx.base_abs + folder_hdr.header_offset,
+                parent_count_abs_offset=parent_count_abs,
             )
         )
     else:
@@ -292,16 +303,12 @@ def _walk_tracklist(
         if chdr.class_name == "MFolderTrack":
             if chdr.payload_offset + 26 <= chdr.end_offset:
                 _walk_tracklist(
-                    ctx,
-                    chdr.payload_offset + 26,
-                    chdr.end_offset,
-                    next_path,
-                    parent_is_system=is_sys,
-                    folder_hdr=chdr,
-                    depth=depth + 1,
+                    ctx, chdr.payload_offset + 26, chdr.end_offset, next_path,
+                    parent_is_system=is_sys, folder_hdr=chdr,
+                    parent_count_abs=this_count_abs, depth=depth + 1,
                 )
         else:
-            _append_track_span(ctx, chdr, next_path, is_sys)
+            _append_track_span(ctx, chdr, next_path, is_sys, this_count_abs)
         cur = chdr.end_offset
 
 

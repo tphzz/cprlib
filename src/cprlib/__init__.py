@@ -46,6 +46,7 @@ from ._core.models import (
     CprNotFoundError,
     CprPoolClip,
     CprPreFilter,
+    CprPruneResult,
     CprRecord,
     CprRecordDiff,
     CprRelinkEntry,
@@ -101,6 +102,7 @@ from ._parsing.queries import (
 from ._patching.document import CprBuffer
 from ._patching.events import patch_event_gain, patch_event_mute, patch_event_volume_curve
 from ._patching.mixer import (
+    ChannelMixerPatch,
     patch_channel_direct_routing,
     patch_channel_pan,
     patch_channel_phase,
@@ -108,12 +110,14 @@ from ._patching.mixer import (
     patch_channel_pre_gain,
     patch_channel_routing,
     patch_channel_volume,
+    patch_channels_mixer,
 )
 from ._patching.plugins import (
     patch_insert_active,
     patch_insert_folder_bypass,
     patch_insert_param,
 )
+from ._patching.prune import prune_empty_folders, remove_tracks
 from ._patching.settings import patch_session_settings
 from ._patching.tracks import deselect_all_tracks, patch_track_color
 from ._parsing.container import verify_cpr_container
@@ -144,6 +148,7 @@ from .writer import (
 )
 
 __all__ = [
+    "ChannelMixerPatch",
     "CprAppVersion",
     "CprAudioEvent",
     "CprAutomationLane",
@@ -171,6 +176,7 @@ __all__ = [
     "CprNotFoundError",
     "CprPoolClip",
     "CprPreFilter",
+    "CprPruneResult",
     "CprRecord",
     "CprRecordDiff",
     "CprRelinkEntry",
@@ -241,6 +247,7 @@ __all__ = [
     "patch_channel_pre_gain",
     "patch_channel_routing",
     "patch_channel_volume",
+    "patch_channels_mixer",
     "patch_event_gain",
     "patch_event_mute",
     "patch_event_volume_curve",
@@ -250,9 +257,11 @@ __all__ = [
     "patch_session_settings",
     "patch_track_color",
     "pre_gain_raw_to_db",
+    "prune_empty_folders",
     "raw_volume_to_db",
     "register_plugin_decoder",
     "relink_check",
+    "remove_tracks",
     "seconds_to_ticks",
     "set_window_view",
     "ticks_to_seconds",

@@ -49,6 +49,7 @@ LAYER_RANK: dict[str, int] = {
     "_writing.plugins": 3,
     "_writing.container": 3,
     "_writing.archive": 3,
+    "_writing.archive_delete": 3,
     "_writing.mixer_blueprints": 3,
     "_writing.blueprints": 3,
     "_writing.skeleton": 3,
@@ -58,6 +59,7 @@ LAYER_RANK: dict[str, int] = {
     "_patching.events": 4,
     "_patching.mixer": 4,
     "_patching.plugins": 4,
+    "_patching.prune": 4,
     "_patching.settings": 4,
     "_patching.tracks": 4,
     "_patching.window_view": 4,
@@ -246,7 +248,7 @@ def test_all_exports_sorted_and_resolvable() -> None:
 
     assert cprlib.CprBuffer is cprlib.lowlevel.CprBuffer
     assert cprlib.verify_cpr_container is cprlib.lowlevel.verify_cpr_container
-    assert cprlib.__version__ == "0.2.1"
+    assert cprlib.__version__ == "0.3.0"
 
 
 def test_cprlib_function_size_and_parameter_limits() -> None:

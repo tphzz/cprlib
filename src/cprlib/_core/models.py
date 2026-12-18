@@ -676,3 +676,20 @@ class CprSessionDiff:
             or self.record_diffs
             or self.byte_diffs
         )
+
+
+@dataclass(frozen=True)
+class CprPruneResult:
+    """Outcome of removing tracks or pruning empty folders, orphaned busses, and unused VCAs."""
+
+    output_bytes: bytes
+    folders_removed: tuple[tuple[str, ...], ...] = ()
+    tracks_removed: tuple[str, ...] = ()
+    buses_removed: tuple[str, ...] = ()
+    vcas_removed: tuple[str, ...] = ()
+    link_groups_removed: tuple[str, ...] = ()
+    track_ids_removed: tuple[int, ...] = ()
+
+    @property
+    def total_removed(self) -> int:
+        return len(self.folders_removed) + len(self.tracks_removed) + len(self.buses_removed) + len(self.vcas_removed)

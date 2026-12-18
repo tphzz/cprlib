@@ -2,22 +2,31 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import replace
 import math
 import struct
 from typing import Literal
 
+from .._core.archive_codec import read_archive_object_header
+from .._core.codec import REC_SUBTYPE_INT64_ARRAY, REC_SUBTYPE_RECORD_ARRAY, REC_TYPE_CONTAINER
 from .._core.models import (
     CprCorruptFileError,
+    CprError,
     CprNotFoundError,
+    CprRecord,
     CprUnsupportedVersionError,
     CprValidationError,
 )
-from .._parsing.container import parse_cpr_container, verify_cpr_container
+from .._parsing.container import find_arch_section, parse_cpr_container, verify_cpr_container
+from .._parsing.records import find_child, parse_record
 from .._parsing.window_view import (
     WindowLayoutSpan,
     scan_project_layouts_workspaces,
     scan_window_layouts_section,
 )
+from .._writing.records import serialize_record
+from .document import replace_section_payload
 from .tracks import deselect_all_tracks
 
 _VIEW_TO_FACTORY_ID: dict[str, str] = {
@@ -174,4 +183,117 @@ def set_window_view(
     post_check = verify_cpr_container(result, allow_legacy=False)
     if not post_check.ok:
         raise CprCorruptFileError(f"Patched .cpr failed container verification: {'; '.join(post_check.errors)}")
+    return result
+
+
+_TRACK_LISTS_MARKER: bytes = b"\x00\x00\x00\x0bTrackLists\x00"
+
+
+def _filter_tracklist_group(
+    grp: tuple[CprRecord, ...],
+    dead_tids: frozenset[int],
+) -> tuple[tuple[CprRecord, ...], bool]:
+    uid_rec = find_child(grp, "UID")
+    ent_rec = find_child(grp, "TrackListEntry")
+    if (
+        uid_rec is None
+        or ent_rec is None
+        or uid_rec.subtype_code != REC_SUBTYPE_INT64_ARRAY
+        or ent_rec.subtype_code != REC_SUBTYPE_RECORD_ARRAY
+        or not isinstance(uid_rec.value, tuple)
+        or not isinstance(ent_rec.value, tuple)
+        or len(uid_rec.value) != len(ent_rec.value)
+    ):
+        return grp, False
+    keep_idx = [i for i, tid in enumerate(uid_rec.value) if tid not in dead_tids]
+    if len(keep_idx) == len(uid_rec.value):
+        return grp, False
+    new_uids = tuple(uid_rec.value[i] for i in keep_idx)
+    new_ents = tuple(ent_rec.value[i] for i in keep_idx)
+    updated = tuple(
+        replace(uid_rec, value=new_uids)
+        if r is uid_rec
+        else (replace(ent_rec, value=new_ents) if r is ent_rec else r)
+        for r in grp
+    )
+    return updated, True
+
+
+def _prune_track_lists_in_section(payload: bytes, dead_tids: frozenset[int]) -> bytes:
+    """Filter *dead_tids* from parallel ``UID`` and ``TrackListEntry`` arrays inside a layout section."""
+    oh = read_archive_object_header(payload, 0, {})
+    if oh is None or oh.end_offset != len(payload) or oh.payload_offset < 8:
+        return payload
+    edits: list[tuple[int, int, bytes]] = []
+    pos = 0
+    while True:
+        idx = payload.find(_TRACK_LISTS_MARKER, pos)
+        if idx < 0:
+            break
+        try:
+            tl = parse_record(payload, idx, len(payload))
+        except CprError:
+            pos = idx + len(_TRACK_LISTS_MARKER)
+            continue
+        if (
+            tl.name != "TrackLists"
+            or tl.type_code != REC_TYPE_CONTAINER
+            or tl.subtype_code != REC_SUBTYPE_RECORD_ARRAY
+            or not isinstance(tl.value, tuple)
+        ):
+            pos = idx + len(_TRACK_LISTS_MARKER)
+            continue
+        new_groups: list[tuple[CprRecord, ...]] = []
+        changed = False
+        for grp in tl.value:
+            filt, hit = _filter_tracklist_group(grp, dead_tids)
+            new_groups.append(filt)
+            changed = changed or hit
+        if changed:
+            edits.append((tl.offset, tl.end_offset, serialize_record(replace(tl, value=tuple(new_groups)))))
+        pos = max(idx + len(_TRACK_LISTS_MARKER), tl.end_offset)
+    if not edits:
+        return payload
+    chunks: list[bytes] = []
+    cur = 0
+    total_delta = 0
+    for s, e, rep in edits:
+        chunks.append(payload[cur:s])
+        chunks.append(rep)
+        total_delta += len(rep) - (e - s)
+        cur = e
+    chunks.append(payload[cur:])
+    out = bytearray(b"".join(chunks))
+    struct.pack_into(">Q", out, oh.payload_offset - 8, oh.payload_size + total_delta)
+    return bytes(out)
+
+
+def prune_layout_track_ids(data: bytes, removed_tids: Sequence[int]) -> bytes:
+    """Remove *removed_tids* from ``WindowLayouts`` and ``ProjectLayouts`` parallel ``TrackLists``."""
+    if isinstance(removed_tids, (str, bytes, bytearray)):
+        raise CprValidationError("removed_tids must be a sequence of integer Track IDs, not str/bytes")
+    dead_list: list[int] = []
+    for tid in removed_tids:
+        if isinstance(tid, bool) or not isinstance(tid, int) or tid < 0:
+            raise CprValidationError(f"Track ID must be a non-negative int (not bool), got {tid!r}")
+        dead_list.append(tid)
+    header = parse_cpr_container(data, allow_legacy=False)
+    if not header.is_64bit:
+        raise CprUnsupportedVersionError("prune_layout_track_ids requires a 64-bit RIF2 Cubase 12+ project")
+    check = verify_cpr_container(data, allow_legacy=False)
+    if not check.ok:
+        raise CprCorruptFileError(f"Source .cpr failed container verification: {'; '.join(check.errors)}")
+    dead = frozenset(dead_list)
+    if not dead:
+        return data
+    result = data
+    for section_name in ("WindowLayouts", "ProjectLayouts"):
+        hdr = parse_cpr_container(result, allow_legacy=False)
+        sec = find_arch_section(hdr, section_name)
+        if sec is None:
+            continue
+        old_pl = result[sec.payload_offset : sec.end_offset]
+        new_pl = _prune_track_lists_in_section(old_pl, dead)
+        if new_pl != old_pl:
+            result = replace_section_payload(result, hdr.sections.index(sec), new_pl)
     return result

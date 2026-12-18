@@ -7,10 +7,16 @@ from pathlib import Path
 from typing import Literal
 
 from ._core.io import atomic_write_bytes, read_bytes_file
-from ._core.models import CprCorruptFileError, CprUnsupportedVersionError, CprVolumeCurvePoint
+from ._core.models import (
+    CprCorruptFileError,
+    CprPruneResult,
+    CprUnsupportedVersionError,
+    CprVolumeCurvePoint,
+)
 from ._parsing.container import parse_cpr_container, verify_cpr_container
 from ._patching.events import patch_event_gain, patch_event_mute, patch_event_volume_curve
 from ._patching.mixer import (
+    ChannelMixerPatch,
     patch_channel_direct_routing,
     patch_channel_pan,
     patch_channel_phase,
@@ -18,12 +24,14 @@ from ._patching.mixer import (
     patch_channel_pre_gain,
     patch_channel_routing,
     patch_channel_volume,
+    patch_channels_mixer,
 )
 from ._patching.plugins import (
     patch_insert_active,
     patch_insert_folder_bypass,
     patch_insert_param,
 )
+from ._patching.prune import prune_empty_folders, remove_tracks
 from ._patching.settings import patch_session_settings
 from ._patching.tracks import deselect_all_tracks, patch_track_color
 from ._patching.window_view import set_window_view
@@ -51,6 +59,8 @@ class CprSessionEditor:
             raise CprCorruptFileError(f"Source .cpr failed container verification: {'; '.join(check.errors)}")
         self._data: bytes = raw
         self._snapshot: bytes | None = None
+        self._last_prune_result: CprPruneResult | None = None
+        self._snapshot_prune_result: CprPruneResult | None = None
 
     @classmethod
     def from_bytes(cls, data: bytes) -> CprSessionEditor:
@@ -64,13 +74,21 @@ class CprSessionEditor:
 
     def __enter__(self) -> CprSessionEditor:
         self._snapshot = self._data
+        self._snapshot_prune_result = self._last_prune_result
         return self
 
     def __exit__(self, exc_type: object, _exc: object, _tb: object) -> None:
         if exc_type is not None and self._snapshot is not None:
             self._data = self._snapshot
+            self._last_prune_result = self._snapshot_prune_result
         self._snapshot = None
+        self._snapshot_prune_result = None
         return None
+
+    @property
+    def last_prune_result(self) -> CprPruneResult | None:
+        """Return the :class:`CprPruneResult` from the most recent :meth:`remove_tracks` or :meth:`prune_empty_folders` call."""
+        return self._last_prune_result
 
     def set_settings(
         self,
@@ -126,6 +144,11 @@ class CprSessionEditor:
     ) -> CprSessionEditor:
         """Patch a track's palette color index (``braF``)."""
         self._data = patch_track_color(self._data, track_name, color_index, track_index=track_index)
+        return self
+
+    def patch_channels_mixer(self, patches: Sequence[ChannelMixerPatch]) -> CprSessionEditor:
+        """Apply a batch of fixed-size mixer channel updates in a single container pass."""
+        self._data = patch_channels_mixer(self._data, patches)
         return self
 
     def set_channel_volume(
@@ -374,6 +397,44 @@ class CprSessionEditor:
             deselect_tracks=False,
         )
         self._data, _ = build_offline_cpr_bytes(req)
+        return self
+
+    def remove_tracks(
+        self,
+        *,
+        track_indices: Sequence[int] = (),
+        folder_paths: Sequence[str | Sequence[str]] = (),
+        clean_dangling_refs: bool = True,
+        prune_orphan_link_groups: bool = True,
+    ) -> CprSessionEditor:
+        """Remove tracks and/or folders cleanly across ``Arrangement1``, ``Devices``, and Layouts."""
+        res = remove_tracks(
+            self._data,
+            track_indices=track_indices,
+            folder_paths=folder_paths,
+            clean_dangling_refs=clean_dangling_refs,
+            prune_orphan_link_groups=prune_orphan_link_groups,
+        )
+        self._data = res.output_bytes
+        self._last_prune_result = res
+        return self
+
+    def prune_empty_folders(
+        self,
+        *,
+        prune_unused_buses: bool = True,
+        prune_unused_vcas: bool = True,
+        preserve_fx_folders: bool = True,
+    ) -> CprSessionEditor:
+        """Iteratively prune empty folders, orphaned downstream Group busses, and unused VCAs."""
+        res = prune_empty_folders(
+            self._data,
+            prune_unused_buses=prune_unused_buses,
+            prune_unused_vcas=prune_unused_vcas,
+            preserve_fx_folders=preserve_fx_folders,
+        )
+        self._data = res.output_bytes
+        self._last_prune_result = res
         return self
 
     def to_bytes(self) -> bytes:
