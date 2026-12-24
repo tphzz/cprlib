@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 import struct
 
 import pytest
@@ -12,14 +13,20 @@ from cprlib import (
     CprNotFoundError,
     CprRecord,
     CprSession,
+    CprSessionEditor,
     CprUnsupportedVersionError,
     CprValidationError,
+    create_blank_cpr_bytes,
     diff_cpr_sessions,
+    patch_mixer_scroll,
     set_window_view,
+    verify_cpr_container,
 )
+from cprlib.cli import main as cli_main
 from cprlib.lowlevel import (
     encode_bom_string,
     rebuild_rif2_container,
+    scan_mixer_scroll_spans,
     serialize_record,
 )
 
@@ -275,3 +282,240 @@ def test_window_view_atomicity_corruption_legacy_and_validation_errors() -> None
         set_window_view(no_layouts, "project")
     with pytest.raises(CprCorruptFileError):
         set_window_view(b"not-a-cpr", "project")
+
+
+def _make_devices_section_with_mixer_units(
+    units: tuple[tuple[str, int, int], ...] = (("Mixer 1", 29, 12), ("IMC-1", 42, 0), ("CTR-1", 15, 4)),
+) -> bytes:
+    unit_recs: list[CprRecord] = [
+        CprRecord("MixerShared", 2, (), subtype_code=0x0006),
+        CprRecord("VSTIRackUiController", 2, (CprRecord("VScroll", 1, 0),), subtype_code=0x0006),
+    ]
+    for uname, hscroll, vscroll in units:
+        gcfg = CprRecord(
+            "GConfig",
+            2,
+            (CprRecord("version", 1, 1), CprRecord("horizontalScroll", 1, hscroll)),
+            subtype_code=0x0006,
+        )
+        unit_recs.append(
+            CprRecord(uname, 2, (CprRecord("verticalScroll", 1, vscroll), gcfg), subtype_code=0x0006)
+        )
+    mixer_rec = CprRecord(
+        "Mixer",
+        2,
+        (
+            CprRecord("Version", 1, 1),
+            CprRecord("UnitsVersion", 1, 1),
+            CprRecord("unitAttr", 2, tuple(unit_recs), subtype_code=0x0006),
+        ),
+        subtype_code=0x0006,
+    )
+    stored = CprRecord("StoredDevices", 2, ("Mixer",), subtype_code=0x0004)
+    body = struct.pack(">I", 2) + serialize_record(stored) + serialize_record(mixer_rec)
+    return _obj_chain("CmObject", "FAttributes", body)
+
+
+def _append_devices_section(cpr_bytes: bytes, devices_payload: bytes) -> bytes:
+    from cprlib.lowlevel import parse_cpr_container
+
+    hdr = parse_cpr_container(cpr_bytes, allow_legacy=False)
+    sections: list[tuple[str, bytes]] = []
+    for sec in hdr.sections:
+        sections.append((sec.tag, cpr_bytes[sec.payload_offset : sec.end_offset]))
+    sections.append(("ROOT", _root_payload("Devices", "FAttributes")))
+    sections.append(("ARCH", devices_payload))
+    return rebuild_rif2_container(sections)
+
+
+def test_close_mixer_removes_mixer_windows_and_reindexes_z_order() -> None:
+    """close_mixer=True removes Mixer entries from WindowLayouts & ProjectLayouts while preserving surviving Z-order."""
+    raw = _make_cpr_with_windows(("Mixer", "PArrangeWindow"), vscroll=180, zoom_left=4.0, selected_track=True)
+    closed = set_window_view(raw, view="project", vertical_scroll=0, zoom_left=0.0, deselect_tracks=True, close_mixer=True)
+    assert verify_cpr_container(closed, allow_legacy=False).ok
+    sess = CprSession.from_bytes(closed)
+    assert sess.window_view.active_window == "project"
+    assert sess.window_view.open_windows == ("PArrangeWindow",)
+    assert sess.window_view.vertical_scroll == 0
+    assert sess.window_view.zoom_left == pytest.approx(0.0, abs=1e-6)
+    assert sess.tracks[0].selected is False
+
+    # Already closed Mixer is a clean zero-delta no-op for layout entry count
+    closed_again = set_window_view(closed, view="project", vertical_scroll=0, zoom_left=0.0, close_mixer=True)
+    assert closed_again == closed
+
+    # 3-window relative Z-order preservation when view=None and Mixer is closed
+    tri = _make_cpr_with_windows(("PArrangeWindow", "Mixer", "PPoolWindow"), z_order=(2, 0, 1))
+    tri_closed = set_window_view(tri, view=None, vertical_scroll=None, close_mixer=True)
+    assert verify_cpr_container(tri_closed, allow_legacy=False).ok
+    tri_view = CprSession.from_bytes(tri_closed).window_view
+    assert tri_view.open_windows == ("PPoolWindow", "PArrangeWindow")
+    assert tri_view.active_factory_id == "PPoolWindow"
+
+    # Multi-workspace ProjectLayouts mixing one workspace without Mixer (in-place reorder) and one with Mixer (splice)
+    from cprlib.lowlevel import parse_cpr_container, scan_project_layouts_workspaces
+
+    ws0 = (
+        CprRecord("Name", 8, "Main", string_encoding="plain_nul"),
+        CprRecord(
+            "Window States",
+            2,
+            (_make_simple_window_recs("PPoolWindow"), _make_arrange_window_recs(vscroll=40, zoom_left=3.0)),
+            subtype_code=0x0005,
+        ),
+        CprRecord("Z-Order", 2, (0, 1), subtype_code=0x0002),
+        CprRecord("GUID", 8, "WS-0", string_encoding="plain_nul"),
+    )
+    ws1 = (
+        CprRecord("Name", 8, "Alt", string_encoding="plain_nul"),
+        CprRecord(
+            "Window States",
+            2,
+            (_make_arrange_window_recs(vscroll=90, zoom_left=5.0), _make_simple_window_recs("Mixer"), _make_simple_window_recs("PPoolWindow")),
+            subtype_code=0x0005,
+        ),
+        CprRecord("Z-Order", 2, (2, 1, 0), subtype_code=0x0002),
+        CprRecord("GUID", 8, "WS-1", string_encoding="plain_nul"),
+    )
+    multi_pl = _obj_chain(
+        "CmObject",
+        "FAttributes",
+        struct.pack(">I", 1)
+        + serialize_record(
+            CprRecord(
+                "Workspaces",
+                2,
+                (
+                    CprRecord("Active Workspace GUID", 8, "WS-0", string_encoding="plain_nul"),
+                    CprRecord("Active Workspace Index", 1, 0),
+                    CprRecord("Workspace", 2, (ws0, ws1), subtype_code=0x0005),
+                ),
+                subtype_code=0x0006,
+            )
+        ),
+    )
+    multi_raw = rebuild_rif2_container([("ROOT", _root_payload("ProjectLayouts", "FAttributes")), ("ARCH", multi_pl)])
+    multi_closed = set_window_view(multi_raw, view="project", vertical_scroll=0, zoom_left=0.0, close_mixer=True)
+    assert verify_cpr_container(multi_closed, allow_legacy=False).ok
+    ws_after = scan_project_layouts_workspaces(multi_closed, parse_cpr_container(multi_closed, allow_legacy=False))
+    assert len(ws_after) == 2
+    assert tuple(e.factory_id for e in ws_after[0].entries) == ("PArrangeWindow", "PPoolWindow")
+    assert tuple(e.factory_id for e in ws_after[1].entries) == ("PArrangeWindow", "PPoolWindow")
+    assert ws_after[0].z_order == (0, 1) and ws_after[1].z_order == (0, 1)
+
+    # Secondary stub PArrangeWindow alongside a full PArrangeWindow whose Zoom Left is NaN and VerticalScroll is absent
+    stub_arr = (
+        CprRecord("Factory ID", 8, "PArrangeWindow", string_encoding="plain_nul"),
+        CprRecord("State", 2, (CprRecord("Version", 1, 1),), subtype_code=0x0006),
+    )
+    nan_full_arr = (
+        CprRecord("Factory ID", 8, "PArrangeWindow", string_encoding="plain_nul"),
+        CprRecord(
+            "State",
+            2,
+            (CprRecord("Maximized", 1, 1), CprRecord("Zoom Left", 4, float("nan")), CprRecord("Zoom Right", 4, 32.0)),
+            subtype_code=0x0006,
+        ),
+    )
+    wl_groups = (stub_arr, nan_full_arr)
+    wl_footer = struct.pack(">I2I", 2, 0, 1) + b"\x00\x02\x00\x00\x0d\x70\x00\x00\x09\xd8"
+    wl_pay = struct.pack(">IQ", 6, 2) + b"".join(_encode_window_group(g) for g in wl_groups) + wl_footer
+    stub_raw = rebuild_rif2_container(
+        [("ROOT", _root_payload("WindowLayouts", "UWindowLayout")), ("ARCH", _obj_chain("CmObject", "UWindowLayout", wl_pay))]
+    )
+    assert CprSession.from_bytes(stub_raw).window_view.zoom_right == pytest.approx(32.0, abs=1e-6)
+    stub_patched = set_window_view(stub_raw, view="project", vertical_scroll=None, zoom_left=0.0, close_mixer=True)
+    assert verify_cpr_container(stub_patched, allow_legacy=False).ok
+    stub_view = CprSession.from_bytes(stub_patched).window_view
+    assert stub_view.zoom_left == pytest.approx(0.0, abs=1e-6)
+    assert stub_view.maximized is True
+
+    # Corrupt Z-Order (duplicate index) fails closed under strict=True when closing Mixer
+    bad_z_raw = _make_cpr_with_windows(("Mixer", "PArrangeWindow"), z_order=(0, 0))
+    with pytest.raises(CprCorruptFileError, match="Z-Order"):
+        set_window_view(bad_z_raw, view="project", close_mixer=True)
+
+    # Validation guards: contradictory view="mixer", non-bool close_mixer, and Mixer-only layout
+    with pytest.raises(CprValidationError, match="close_mixer"):
+        set_window_view(raw, view="mixer", close_mixer=True)
+    with pytest.raises(CprValidationError, match="close_mixer"):
+        set_window_view(raw, view="project", close_mixer=1)  # type: ignore[arg-type]
+    mixer_only = _make_cpr_with_windows(("Mixer",))
+    with pytest.raises(CprValidationError, match="only open window"):
+        set_window_view(mixer_only, view=None, vertical_scroll=None, close_mixer=True)
+
+
+def test_patch_mixer_scroll_and_window_view_mixer_scroll_reset(tmp_path: Path) -> None:
+    """MixConsole scroll offsets parse from Devices->Mixer->unitAttr, reset in-place to 0, and round-trip via CLI/editor."""
+    base = _append_devices_section(
+        _make_cpr_with_windows(("Mixer", "PArrangeWindow"), vscroll=90, zoom_left=2.5),
+        _make_devices_section_with_mixer_units((("Mixer 1", 29, 12), ("IMC-1", 42, 0), ("CTR-1", 15, 4))),
+    )
+    sess_before = CprSession.from_bytes(base)
+    assert sess_before.window_view.mixer_horizontal_scroll == 29
+    assert sess_before.window_view.mixer_scroll_positions == (("Mixer 1", 29), ("IMC-1", 42), ("CTR-1", 15))
+
+    # Standalone zero-shift patch_mixer_scroll resets all MixConsole units in place
+    patched = patch_mixer_scroll(base, horizontal_scroll=0, vertical_scroll=0)
+    assert len(patched) == len(base)
+    assert verify_cpr_container(patched, allow_legacy=False).ok
+    sess_after = CprSession.from_bytes(patched)
+    assert sess_after.window_view.mixer_horizontal_scroll == 0
+    assert sess_after.window_view.mixer_scroll_positions == (("Mixer 1", 0), ("IMC-1", 0), ("CTR-1", 0))
+    from cprlib.lowlevel import parse_cpr_container
+
+    spans_after = scan_mixer_scroll_spans(patched, parse_cpr_container(patched, allow_legacy=False))
+    assert all(sp.vertical_scroll == 0 and sp.horizontal_scroll == 0 for sp in spans_after)
+    diff = diff_cpr_sessions(sess_before, sess_after, include_records=False)
+    assert diff.window_view_changes["mixer_horizontal_scroll"] == (29, 0)
+
+    # Combined set_window_view + CprSessionEditor closes Mixer and resets MixConsole scroll (H and V)
+    ed = CprSessionEditor.from_bytes(base).set_window_view(
+        "project",
+        vertical_scroll=0,
+        zoom_left=0.0,
+        deselect_tracks=True,
+        close_mixer=True,
+        mixer_horizontal_scroll=0,
+        mixer_vertical_scroll=0,
+    )
+    ed_bytes = ed.to_bytes()
+    ed_sess = CprSession.from_bytes(ed_bytes)
+    assert ed_sess.window_view.open_windows == ("PArrangeWindow",)
+    assert ed_sess.window_view.mixer_horizontal_scroll == 0
+    ed_spans = scan_mixer_scroll_spans(ed_bytes, parse_cpr_container(ed_bytes, allow_legacy=False))
+    assert all(sp.vertical_scroll == 0 and sp.horizontal_scroll == 0 for sp in ed_spans)
+    ed.set_mixer_scroll(horizontal_scroll=3, vertical_scroll=1)
+    assert CprSession.from_bytes(ed.to_bytes()).window_view.mixer_horizontal_scroll == 3
+
+    # CLI set-view --close-mixer --mixer-scroll 0 --mixer-vertical-scroll 0
+    in_cpr, out_cpr = tmp_path / "in.cpr", tmp_path / "out.cpr"
+    in_cpr.write_bytes(base)
+    assert (
+        cli_main(
+            ["set-view", str(in_cpr), str(out_cpr), "--close-mixer", "--mixer-scroll", "0", "--mixer-vertical-scroll", "0", "--deselect"]
+        )
+        == 0
+    )
+    cli_view = CprSession.from_bytes(out_cpr.read_bytes()).window_view
+    assert cli_view.open_windows == ("PArrangeWindow",)
+    assert cli_view.mixer_horizontal_scroll == 0
+
+    # Zero-donor blank project without unitAttr: scroll=0 is a no-op; non-zero raises CprNotFoundError
+    blank = create_blank_cpr_bytes()
+    assert patch_mixer_scroll(blank, horizontal_scroll=0, vertical_scroll=0) == blank
+    blank_view = set_window_view(blank, view="project", close_mixer=True, mixer_horizontal_scroll=0)
+    assert verify_cpr_container(blank_view, allow_legacy=False).ok
+    assert CprSession.from_bytes(blank_view).window_view.open_windows == ("PArrangeWindow",)
+    with pytest.raises(CprNotFoundError, match="horizontalScroll"):
+        patch_mixer_scroll(blank, horizontal_scroll=5)
+    # Corrupt Devices section fails closed under strict=True
+    corrupt_dev = _append_devices_section(_make_cpr_with_windows(("PArrangeWindow",)), b"\x00\x01\x02\x03")
+    with pytest.raises(CprCorruptFileError, match="Devices"):
+        patch_mixer_scroll(corrupt_dev, horizontal_scroll=0)
+    with pytest.raises(CprValidationError, match="horizontal_scroll"):
+        patch_mixer_scroll(base, horizontal_scroll=-1)
+    with pytest.raises(CprValidationError, match="horizontal_scroll"):
+        patch_mixer_scroll(base, horizontal_scroll=True)
+    with pytest.raises(CprUnsupportedVersionError):
+        patch_mixer_scroll(b"RIFF" + struct.pack("<I", 4) + b"NUND", horizontal_scroll=0)

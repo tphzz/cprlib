@@ -357,6 +357,8 @@ def _diff_window_view(before: ParsedCprSession, after: ParsedCprSession) -> dict
         "zoom_right",
         "zoom_factor",
         "maximized",
+        "mixer_horizontal_scroll",
+        "mixer_scroll_positions",
     ):
         vb, va = getattr(before.window_view, attr), getattr(after.window_view, attr)
         if not _values_equal(vb, va):

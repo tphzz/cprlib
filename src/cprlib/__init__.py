@@ -137,7 +137,12 @@ from ._patching.prune import prune_empty_folders, remove_tracks
 from ._patching.settings import patch_project_paths, patch_session_settings
 from ._patching.tracks import deselect_all_tracks, patch_track_color
 from ._parsing.container import verify_cpr_container
-from ._patching.window_view import patch_folder_height, patch_track_height, set_window_view
+from ._patching.window_view import (
+    patch_folder_height,
+    patch_mixer_scroll,
+    patch_track_height,
+    set_window_view,
+)
 from ._version import __version__
 from ._writing.media import write_placeholder_wav
 from ._writing.skeleton import create_blank_cpr_bytes
@@ -281,6 +286,7 @@ __all__ = [
     "patch_insert_active",
     "patch_insert_folder_bypass",
     "patch_insert_param",
+    "patch_mixer_scroll",
     "patch_project_paths",
     "patch_session_settings",
     "patch_track_color",

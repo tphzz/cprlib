@@ -51,6 +51,17 @@ class WindowEntrySpan:
 
 
 @dataclass(frozen=True)
+class MixerScrollSpan:
+    """Exact file-absolute scroll scalar offsets for one MixConsole unit in ``Devices -> Mixer -> unitAttr``."""
+
+    unit_name: str
+    horizontal_scroll: int | None = None
+    horizontal_scroll_abs_offset: int | None = None
+    vertical_scroll: int | None = None
+    vertical_scroll_abs_offset: int | None = None
+
+
+@dataclass(frozen=True)
 class WindowLayoutSpan:
     """Contiguous list of window entries and optional Z-order table inside ``WindowLayouts`` or ``ProjectLayouts``."""
 
@@ -63,6 +74,21 @@ class WindowLayoutSpan:
     z_order_elem_size: int = 0
     workspace_guid: str | None = None
     is_active_workspace: bool = True
+    list_count_abs_offset: int | None = None
+    list_count_elem_size: int = 0
+
+
+def is_populated_arrange_entry(entry: WindowEntrySpan) -> bool:
+    """Return True when *entry* is a populated ``PArrangeWindow`` carrying scroll or zoom offsets (not a stub)."""
+    return entry.factory_id == "PArrangeWindow" and any(
+        off is not None
+        for off in (
+            entry.zoom_left_abs_offset,
+            entry.zoom_right_abs_offset,
+            entry.zoom_factor_abs_offset,
+            entry.vertical_scroll_abs_offset,
+        )
+    )
 
 
 def _is_valid_z_order(z_order: tuple[int, ...], count: int) -> bool:
@@ -175,14 +201,24 @@ def _parse_window_layouts_z_order(
     end: int,
     base_abs: int,
     win_cnt: int,
+    *,
+    strict: bool = False,
 ) -> tuple[tuple[int, ...], int | None, int]:
+    if cur >= end:
+        return (), None, 0
     if cur + 4 > end:
+        if strict:
+            raise CprCorruptFileError("WindowLayouts has truncated trailing Z-Order header")
         return (), None, 0
     z_cnt = int(struct.unpack_from(">I", buf, cur)[0])
     if z_cnt == 0 or z_cnt > _MAX_WINDOWS or cur + 4 + z_cnt * 4 > end:
+        if strict:
+            raise CprCorruptFileError(f"WindowLayouts declares invalid Z-Order count: {z_cnt}")
         return (), None, 0
     z_vals = tuple(int(v) for v in struct.unpack_from(f">{z_cnt}I", buf, cur + 4))
     if not _is_valid_z_order(z_vals, win_cnt):
+        if strict:
+            raise CprCorruptFileError(f"WindowLayouts Z-Order {z_vals!r} is not a valid permutation of 0..{win_cnt - 1}")
         return (), None, 0
     return z_vals, base_abs + cur + 4, 4
 
@@ -241,7 +277,9 @@ def scan_window_layouts_section(
             return None
         entries.append(entry)
         cur = p
-    z_order, z_off, z_elem = _parse_window_layouts_z_order(buf, cur, oh.end_offset, sec.payload_offset, len(entries))
+    z_order, z_off, z_elem = _parse_window_layouts_z_order(
+        buf, cur, oh.end_offset, sec.payload_offset, len(entries), strict=strict
+    )
     return WindowLayoutSpan(
         section_name="WindowLayouts",
         abs_list_start=list_start,
@@ -250,6 +288,8 @@ def scan_window_layouts_section(
         z_order=z_order,
         z_order_abs_offset=z_off,
         z_order_elem_size=z_elem,
+        list_count_abs_offset=sec.payload_offset + oh.payload_offset + 4,
+        list_count_elem_size=8,
     )
 
 
@@ -258,6 +298,7 @@ def _scan_workspace_window_states(
     base_abs: int,
     *,
     is_active: bool,
+    strict: bool = False,
 ) -> WindowLayoutSpan | None:
     ws_rec = next(
         (
@@ -288,17 +329,23 @@ def _scan_workspace_window_states(
     z_off: int | None = None
     z_elem = 0
     z_rec = find_child(ws_group, "Z-Order")
-    if (
-        z_rec is not None
-        and z_rec.type_code == REC_TYPE_CONTAINER
-        and z_rec.subtype_code == REC_SUBTYPE_INT64_ARRAY
-        and isinstance(z_rec.value, tuple)
-    ):
-        cand = tuple(int(v) for v in z_rec.value)
-        if _is_valid_z_order(cand, len(entries)):
-            z_order = cand
-            z_off = base_abs + z_rec.end_offset - 8 * len(cand)
-            z_elem = 8
+    if z_rec is not None:
+        if (
+            z_rec.type_code == REC_TYPE_CONTAINER
+            and z_rec.subtype_code == REC_SUBTYPE_INT64_ARRAY
+            and isinstance(z_rec.value, tuple)
+        ):
+            cand = tuple(int(v) for v in z_rec.value)
+            if _is_valid_z_order(cand, len(entries)):
+                z_order = cand
+                z_off = base_abs + z_rec.end_offset - 8 * len(cand)
+                z_elem = 8
+            elif strict:
+                raise CprCorruptFileError(
+                    f"ProjectLayouts Z-Order {cand!r} is not a valid permutation of 0..{len(entries) - 1}"
+                )
+        elif strict:
+            raise CprCorruptFileError("ProjectLayouts Z-Order record is not an INT64 array")
     return WindowLayoutSpan(
         section_name="ProjectLayouts",
         abs_list_start=entries[0].abs_start,
@@ -309,12 +356,16 @@ def _scan_workspace_window_states(
         z_order_elem_size=z_elem,
         workspace_guid=ws_guid,
         is_active_workspace=is_active,
+        list_count_abs_offset=entries[0].abs_start - 4 if entries[0].abs_start >= base_abs + 4 else None,
+        list_count_elem_size=4,
     )
 
 
 def _extract_workspace_spans(
     ws_children: tuple[CprRecord, ...],
     base_abs: int,
+    *,
+    strict: bool = False,
 ) -> list[WindowLayoutSpan]:
     guid_rec = find_child(ws_children, "Active Workspace GUID")
     active_guid = guid_rec.value if (guid_rec is not None and isinstance(guid_rec.value, str)) else None
@@ -335,7 +386,7 @@ def _extract_workspace_spans(
             is_act = (active_guid is not None and g_val == active_guid) or (
                 active_guid is None and ws_ordinal == active_idx
             )
-            ws_span = _scan_workspace_window_states(ws_group, base_abs, is_active=is_act)
+            ws_span = _scan_workspace_window_states(ws_group, base_abs, is_active=is_act, strict=strict)
             if ws_span is not None:
                 spans.append(ws_span)
             ws_ordinal += 1
@@ -371,7 +422,7 @@ def scan_project_layouts_workspaces(
             p = rec.end_offset
             ws_children = child_object(rec) if rec.name == "Workspaces" else None
             if ws_children is not None:
-                spans.extend(_extract_workspace_spans(ws_children, sec.payload_offset))
+                spans.extend(_extract_workspace_spans(ws_children, sec.payload_offset, strict=strict))
     except CprCorruptFileError:
         if strict:
             raise
@@ -379,17 +430,95 @@ def scan_project_layouts_workspaces(
     return tuple(spans)
 
 
+def _extract_i64_scroll_field(
+    rec: CprRecord | None,
+    base_abs: int,
+    label: str,
+    *,
+    strict: bool,
+) -> tuple[int | None, int | None]:
+    if rec is None:
+        return None, None
+    if rec.type_code != REC_TYPE_INT64 or isinstance(rec.value, bool) or not isinstance(rec.value, int) or rec.end_offset - rec.offset < 8:
+        if strict:
+            raise CprCorruptFileError(f"Non-INT64 {label} record in Devices -> Mixer -> unitAttr")
+        return None, None
+    return rec.value, base_abs + rec.end_offset - 8
+
+
+def scan_mixer_scroll_spans(
+    data: bytes,
+    header: CprHeaderInfo,
+    *,
+    strict: bool = False,
+) -> tuple[MixerScrollSpan, ...]:
+    """Structurally parse MixConsole scroll scalar offsets inside ``Devices -> Mixer -> unitAttr``."""
+    sec = find_arch_section(header, "Devices")
+    if sec is None:
+        return ()
+    buf = data[sec.payload_offset : sec.end_offset]
+    oh = read_archive_object_header(buf, 0, {})
+    if oh is None or oh.class_name != "FAttributes" or oh.payload_offset + 4 > oh.end_offset:
+        if strict:
+            raise CprCorruptFileError("Devices section has malformed FAttributes header")
+        return ()
+    rcnt = int(struct.unpack_from(">I", buf, oh.payload_offset)[0])
+    if rcnt > 1024:
+        if strict:
+            raise CprCorruptFileError(f"Devices section declares invalid root record count: {rcnt}")
+        return ()
+    p = oh.payload_offset + 4
+    mixer_rec: CprRecord | None = None
+    try:
+        for _ in range(rcnt):
+            rec = parse_record(buf, p, oh.end_offset)
+            p = rec.end_offset
+            if rec.name == "Mixer":
+                mixer_rec = rec
+                break
+    except CprCorruptFileError:
+        if strict:
+            raise
+        return ()
+    mixer_children = child_object(mixer_rec)
+    unit_attr = child_object(find_child(mixer_children, "unitAttr")) if mixer_children is not None else None
+    if unit_attr is None:
+        return ()
+    spans: list[MixerScrollSpan] = []
+    for unit_rec in unit_attr:
+        unit_children = child_object(unit_rec)
+        if unit_children is None:
+            continue
+        gcfg = child_object(find_child(unit_children, "GConfig"))
+        hs_rec = find_child(gcfg, "horizontalScroll") if gcfg is not None else None
+        vs_rec = find_child(unit_children, "verticalScroll")
+        h_val, h_off = _extract_i64_scroll_field(hs_rec, sec.payload_offset, f"{unit_rec.name}/horizontalScroll", strict=strict)
+        v_val, v_off = _extract_i64_scroll_field(vs_rec, sec.payload_offset, f"{unit_rec.name}/verticalScroll", strict=strict)
+        if h_off is not None or v_off is not None:
+            spans.append(MixerScrollSpan(unit_rec.name, h_val, h_off, v_val, v_off))
+    return tuple(spans)
+
+
 def extract_window_view(data: bytes, header: CprHeaderInfo) -> CprWindowView:
-    """Extract active window focus (Z-order aware), vertical scroll, and horizontal zoom from a ``.cpr`` project."""
+    """Extract active window focus (Z-order aware), vertical scroll, horizontal zoom, and MixConsole scroll."""
+    mixer_spans = scan_mixer_scroll_spans(data, header)
+    scroll_positions = tuple((s.unit_name, s.horizontal_scroll) for s in mixer_spans if s.horizontal_scroll is not None)
+    primary_mx = next(
+        (val for name, val in scroll_positions if name == "Mixer 1"),
+        scroll_positions[0][1] if scroll_positions else None,
+    )
     primary = scan_window_layouts_section(data, header)
     if primary is None:
         ws_spans = scan_project_layouts_workspaces(data, header)
         primary = next((s for s in ws_spans if s.is_active_workspace), ws_spans[0] if ws_spans else None)
     if primary is None or not primary.entries:
-        return CprWindowView()
+        return CprWindowView(mixer_horizontal_scroll=primary_mx, mixer_scroll_positions=scroll_positions)
     ordered = _entries_in_z_order(primary)
     active_fid = ordered[0].factory_id
-    arrange = next((e for e in ordered if e.factory_id == "PArrangeWindow"), None)
+    arrange = next(
+        (e for e in ordered if is_populated_arrange_entry(e)),
+        next((e for e in ordered if e.factory_id == "PArrangeWindow"), None),
+    )
     return CprWindowView(
         active_window=_FACTORY_ID_TO_VIEW.get(active_fid, active_fid),
         active_factory_id=active_fid,
@@ -399,4 +528,6 @@ def extract_window_view(data: bytes, header: CprHeaderInfo) -> CprWindowView:
         zoom_right=arrange.zoom_right if arrange is not None else None,
         zoom_factor=arrange.zoom_factor if arrange is not None else None,
         maximized=arrange.maximized if arrange is not None else None,
+        mixer_horizontal_scroll=primary_mx,
+        mixer_scroll_positions=scroll_positions,
     )

@@ -214,6 +214,9 @@ def _cmd_set_view(args: argparse.Namespace) -> int:
         vertical_scroll=args.scroll,
         zoom_left=args.zoom_left,
         deselect_tracks=bool(args.deselect),
+        close_mixer=bool(args.close_mixer),
+        mixer_horizontal_scroll=args.mixer_scroll,
+        mixer_vertical_scroll=args.mixer_vertical_scroll,
     )
     atomic_write_bytes(out_path, patched)
     print(f"Wrote {out_path} ({len(patched)} bytes, view={args.view})")
@@ -278,6 +281,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_view.add_argument("--scroll", type=int, default=0, help="Vertical track scroll in pixels (default: 0).")
     p_view.add_argument("--zoom-left", type=float, default=0.0, help="Timeline horizontal left zoom (default: 0.0).")
     p_view.add_argument("--deselect", action="store_true", help="Deselect all tracks.")
+    p_view.add_argument("--close-mixer", action="store_true", help="Close open MixConsole window(s) in layout sections.")
+    p_view.add_argument("--mixer-scroll", type=int, default=None, help="Set MixConsole horizontal scroll offset (0 = leftmost).")
+    p_view.add_argument("--mixer-vertical-scroll", type=int, default=None, help="Set MixConsole vertical scroll offset (0 = top).")
     p_view.add_argument("--overwrite", action="store_true", help="Allow overwriting the input file in place.")
     p_view.set_defaults(func=_cmd_set_view)
     return parser

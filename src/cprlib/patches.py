@@ -33,6 +33,7 @@ from ._patching.tracks import deselect_all_tracks, patch_track_color
 from ._patching.window_view import (
     patch_folder_height,
     patch_layout_track_heights,
+    patch_mixer_scroll,
     patch_track_height,
     prune_layout_track_ids,
     set_window_view,
@@ -65,6 +66,7 @@ __all__ = [
     "patch_insert_folder_bypass",
     "patch_insert_param",
     "patch_layout_track_heights",
+    "patch_mixer_scroll",
     "patch_project_paths",
     "patch_session_settings",
     "patch_track_color",

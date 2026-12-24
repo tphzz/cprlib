@@ -681,7 +681,7 @@ class CprAutomationLane:
 
 @dataclass(frozen=True)
 class CprWindowView:
-    """Active window focus, scroll position, and zoom state parsed from ``WindowLayouts`` / ``ProjectLayouts``."""
+    """Active window focus, Arrange scroll/zoom, and MixConsole scroll parsed from layouts and ``Devices -> Mixer -> unitAttr``."""
 
     active_window: str | None = None
     active_factory_id: str | None = None
@@ -691,6 +691,8 @@ class CprWindowView:
     zoom_right: float | None = None
     zoom_factor: float | None = None
     maximized: bool | None = None
+    mixer_horizontal_scroll: int | None = None
+    mixer_scroll_positions: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)

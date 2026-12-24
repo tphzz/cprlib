@@ -331,6 +331,7 @@ class OfflineCprWriteRequest:
     zoom_left: float | None = None
     zoom_right: float | None = None
     zoom_factor: float | None = None
+    folder_insert_position: Literal["end", "before_vca"] = "end"
 
 
 @dataclass(frozen=True)
@@ -577,7 +578,46 @@ def _preallocate_bus_uids(
     return pre
 
 
-def _resolve_container_insertion(arr: bytes, folder_selector: str | None) -> tuple[int, int, int]:
+def _is_vca_device_track(arr: bytes, chdr: ArchiveObjectHeader) -> bool:
+    """Return True when *chdr* is an ``MDeviceTrackEvent`` carrying a VCA channel strip (``Type == 19``)."""
+    if chdr.class_name != "MDeviceTrackEvent":
+        return False
+    for _off, _name, recs in iter_channel_record_blocks(arr[chdr.payload_offset : chdr.end_offset]):
+        type_rec = find_child(recs, "Type")
+        return type_rec is not None and not isinstance(type_rec.value, bool) and type_rec.value == 19
+    return False
+
+
+def _find_first_vca_child_offset(
+    arr: bytes,
+    ct: dict[int, tuple[str, int]],
+    cnt_off: int,
+    list_end: int,
+) -> int | None:
+    """Return the header offset of the first direct-child VCA track inside an ``MTrackList``, or ``None``."""
+    count = int(struct.unpack_from(">I", arr, cnt_off)[0])
+    cur = cnt_off + 4
+    for _ in range(min(count, 4096)):
+        chdr = read_archive_object_header(arr, cur, ct, limit=list_end)
+        if chdr is None:
+            if cur + 8 <= list_end:
+                ref_val = int(struct.unpack_from(">Q", arr, cur)[0])
+                if 0 <= ref_val < cur:
+                    cur += 8
+                    continue
+            break
+        if _is_vca_device_track(arr, chdr):
+            return chdr.header_offset
+        cur = chdr.end_offset
+    return None
+
+
+def _resolve_container_insertion(
+    arr: bytes,
+    folder_selector: str | None,
+    *,
+    insert_position: Literal["end", "before_vca"] = "end",
+) -> tuple[int, int, int]:
     """Locate ``(insert_pos, target_container_ref, child_count_offset)`` for root or an existing named folder."""
     ct = build_archive_class_table(arr)
     if folder_selector is None or not folder_selector.strip():
@@ -613,7 +653,12 @@ def _resolve_container_insertion(arr: bytes, folder_selector: str | None) -> tup
             raise CprValidationError(f"Ambiguous folder name {folder_selector!r}; pass full slash path (e.g. 'Parent/Child')")
         raise CprNotFoundError(f"Target folder not found: {folder_selector!r}")
     cnt_off = locate_mtracklist_child_count_offset(arr, chosen.abs_list_payload_offset, chosen.abs_list_end_offset)
-    return chosen.abs_list_end_offset, chosen.abs_list_payload_offset - 8, cnt_off
+    insert_pos = chosen.abs_list_end_offset
+    if insert_position == "before_vca":
+        vca_off = _find_first_vca_child_offset(arr, ct, cnt_off, chosen.abs_list_end_offset)
+        if vca_off is not None:
+            insert_pos = vca_off
+    return insert_pos, chosen.abs_list_payload_offset - 8, cnt_off
 
 
 def _check_finite_real(val: object, label: str, *, allow_neg: bool = False, strictly_pos: bool = False) -> float:
@@ -1173,15 +1218,34 @@ def _register_new_folders(
     return by_path, by_leaf, batches, batch_selectors
 
 
-def _plan_insertion_batches(request: OfflineCprWriteRequest) -> list[tuple[str | None, list[_PlanNode]]]:
+def _split_existing_folder_batch(
+    target_sel: str | None,
+    nodes: list[_PlanNode],
+    insert_pos: Literal["end", "before_vca"],
+) -> list[tuple[str | None, list[_PlanNode], Literal["end", "before_vca"]]]:
+    if target_sel is None or insert_pos != "before_vca":
+        return [(target_sel, nodes, "end")]
+    last_non_vca = max((i for i, n in enumerate(nodes) if n.kind != "vca"), default=-1)
+    if last_non_vca < 0:
+        return [(target_sel, nodes, "end")]
+    head, tail = nodes[: last_non_vca + 1], nodes[last_non_vca + 1 :]
+    if tail:
+        return [(target_sel, head, "before_vca"), (target_sel, tail, "end")]
+    return [(target_sel, head, "before_vca")]
+
+
+def _plan_insertion_batches(
+    request: OfflineCprWriteRequest,
+) -> list[tuple[str | None, list[_PlanNode], Literal["end", "before_vca"]]]:
     """Build ordered insertion batches grouped by casefolded existing target container (``None`` = root)."""
     by_path, by_leaf, batches, batch_selectors = _register_new_folders(request.folders)
     seq = len(request.folders)
+    vca_tier, audio_tier = (4, 3) if request.folder_insert_position == "before_vca" else (3, 4)
     typed_groups: tuple[tuple[Literal["group", "fx", "vca", "audio"], int, Sequence[Any]], ...] = (
         ("group", 1, request.group_channels),
         ("fx", 2, request.fx_channels),
-        ("vca", 3, request.vca_faders),
-        ("audio", 4, request.tracks),
+        ("vca", vca_tier, request.vca_faders),
+        ("audio", audio_tier, request.tracks),
     )
     for kind, tier, items in typed_groups:
         for item in items:
@@ -1204,10 +1268,10 @@ def _plan_insertion_batches(request: OfflineCprWriteRequest) -> list[tuple[str |
 
     for fnode in by_path.values():
         fnode.children.sort(key=lambda n: n.sort_key)
-    ordered: list[tuple[str | None, list[_PlanNode]]] = []
+    ordered: list[tuple[str | None, list[_PlanNode], Literal["end", "before_vca"]]] = []
     for bkey, nodes in batches.items():
         nodes.sort(key=lambda n: n.sort_key)
-        ordered.append((batch_selectors.get(bkey), nodes))
+        ordered.extend(_split_existing_folder_batch(batch_selectors.get(bkey), nodes, request.folder_insert_position))
     return ordered
 
 
@@ -1429,13 +1493,13 @@ def _encode_node_sequence(
 
 def _apply_planned_batches(
     arr: bytes,
-    batches: Sequence[tuple[str | None, list[_PlanNode]]],
+    batches: Sequence[tuple[str | None, list[_PlanNode], Literal["end", "before_vca"]]],
     state: _WriteState,
 ) -> bytes:
-    for target_folder, nodes in batches:
+    for target_folder, nodes, batch_pos in batches:
         if not nodes:
             continue
-        insert_pos, target_ref, cnt_off = _resolve_container_insertion(arr, target_folder)
+        insert_pos, target_ref, cnt_off = _resolve_container_insertion(arr, target_folder, insert_position=batch_pos)
         ctx = resolve_class_context_before(arr, insert_pos)
         track_map_entries: list[tuple[int, int]] = []
         batch_clips: list[tuple[str, int]] = []
@@ -1731,6 +1795,10 @@ def build_offline_cpr_bytes(request: OfflineCprWriteRequest) -> tuple[bytes, Off
         raise CprValidationError(f"deselect_tracks must be bool, got {request.deselect_tracks!r}")
     if request.initial_view is not None and request.initial_view not in ("project", "mixer"):
         raise CprValidationError(f"initial_view must be 'project', 'mixer', or None, got {request.initial_view!r}")
+    if request.folder_insert_position not in ("end", "before_vca"):
+        raise CprValidationError(
+            f"folder_insert_position must be 'end' or 'before_vca', got {request.folder_insert_position!r}"
+        )
     _check_audio_basename_collisions(request)
     base_bytes, is_zero_donor = _load_base_cpr_bytes(request)
     header = parse_cpr_container(base_bytes, allow_legacy=False)

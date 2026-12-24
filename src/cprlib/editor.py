@@ -44,7 +44,12 @@ from ._patching.plugins import (
 from ._patching.prune import prune_empty_folders, remove_tracks
 from ._patching.settings import patch_session_settings, sync_project_paths_if_present
 from ._patching.tracks import deselect_all_tracks, patch_track_color
-from ._patching.window_view import patch_folder_height, patch_track_height, set_window_view
+from ._patching.window_view import (
+    patch_folder_height,
+    patch_mixer_scroll,
+    patch_track_height,
+    set_window_view,
+)
 from .writer import (
     OfflineAudioTrackRequest,
     OfflineCprWriteRequest,
@@ -131,8 +136,11 @@ class CprSessionEditor:
         zoom_right: float | None = None,
         zoom_factor: float | None = None,
         deselect_tracks: bool = False,
+        close_mixer: bool = False,
+        mixer_horizontal_scroll: int | None = None,
+        mixer_vertical_scroll: int | None = None,
     ) -> CprSessionEditor:
-        """Set the active opening window (Project, MixConsole, or ``None`` to keep current), vertical scroll, and timeline zoom."""
+        """Set the active opening window, Arrange scroll/zoom, optional MixConsole close, and MixConsole scroll."""
         self._data = set_window_view(
             self._data,
             view=view,
@@ -141,6 +149,23 @@ class CprSessionEditor:
             zoom_right=zoom_right,
             zoom_factor=zoom_factor,
             deselect_tracks=deselect_tracks,
+            close_mixer=close_mixer,
+            mixer_horizontal_scroll=mixer_horizontal_scroll,
+            mixer_vertical_scroll=mixer_vertical_scroll,
+        )
+        return self
+
+    def set_mixer_scroll(
+        self,
+        *,
+        horizontal_scroll: int | None = 0,
+        vertical_scroll: int | None = None,
+    ) -> CprSessionEditor:
+        """Set MixConsole horizontal/vertical scroll positions across ``Devices -> Mixer -> unitAttr``."""
+        self._data = patch_mixer_scroll(
+            self._data,
+            horizontal_scroll=horizontal_scroll,
+            vertical_scroll=vertical_scroll,
         )
         return self
 
@@ -436,6 +461,7 @@ class CprSessionEditor:
         expanded: bool = True,
         height_rows: float | int | None = None,
         height_px: int | None = None,
+        folder_insert_position: Literal["end", "before_vca"] = "end",
     ) -> CprSessionEditor:
         """Insert a new user Folder Track with full 64-bit ``ARCH`` relocation."""
         try:
@@ -456,39 +482,58 @@ class CprSessionEditor:
             ),
             initial_view=None,
             deselect_tracks=False,
+            folder_insert_position=folder_insert_position,
         )
         self._data, _ = build_offline_cpr_bytes(req)
         return self
 
-    def add_audio_track(self, track: OfflineAudioTrackRequest) -> CprSessionEditor:
+    def add_audio_track(
+        self,
+        track: OfflineAudioTrackRequest,
+        *,
+        folder_insert_position: Literal["end", "before_vca"] = "end",
+    ) -> CprSessionEditor:
         """Insert a new Mono/Stereo Audio Track (and any events/Pool clips) with full 64-bit ``ARCH`` relocation."""
         req = OfflineCprWriteRequest(
             template_bytes=self._data,
             tracks=(track,),
             initial_view=None,
             deselect_tracks=False,
+            folder_insert_position=folder_insert_position,
         )
         self._data, _ = build_offline_cpr_bytes(req)
         return self
 
-    def add_group_channel(self, group: OfflineGroupChannelRequest) -> CprSessionEditor:
+    def add_group_channel(
+        self,
+        group: OfflineGroupChannelRequest,
+        *,
+        folder_insert_position: Literal["end", "before_vca"] = "end",
+    ) -> CprSessionEditor:
         """Insert a new Mono/Stereo Group Channel (``Type=2``) with full 64-bit ``ARCH`` relocation."""
         req = OfflineCprWriteRequest(
             template_bytes=self._data,
             group_channels=(group,),
             initial_view=None,
             deselect_tracks=False,
+            folder_insert_position=folder_insert_position,
         )
         self._data, _ = build_offline_cpr_bytes(req)
         return self
 
-    def add_fx_channel(self, fx: OfflineFxChannelRequest) -> CprSessionEditor:
+    def add_fx_channel(
+        self,
+        fx: OfflineFxChannelRequest,
+        *,
+        folder_insert_position: Literal["end", "before_vca"] = "end",
+    ) -> CprSessionEditor:
         """Insert a new Mono/Stereo FX Channel (``Type=6``) with full 64-bit ``ARCH`` relocation."""
         req = OfflineCprWriteRequest(
             template_bytes=self._data,
             fx_channels=(fx,),
             initial_view=None,
             deselect_tracks=False,
+            folder_insert_position=folder_insert_position,
         )
         self._data, _ = build_offline_cpr_bytes(req)
         return self

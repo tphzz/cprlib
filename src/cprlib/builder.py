@@ -967,6 +967,7 @@ class CprSessionSpec:
         project_dir: str = "",
         audio_dir: Path | str | None = None,
         copy_audio_files: bool = False,
+        folder_insert_position: Literal["end", "before_vca"] = "end",
     ) -> OfflineCprWriteRequest:
         """Convert this declarative spec into an :class:`OfflineCprWriteRequest`."""
         return OfflineCprWriteRequest(
@@ -997,6 +998,7 @@ class CprSessionSpec:
             zoom_left=self.zoom_left,
             zoom_right=self.zoom_right,
             zoom_factor=self.zoom_factor,
+            folder_insert_position=folder_insert_position,
         )
 
 

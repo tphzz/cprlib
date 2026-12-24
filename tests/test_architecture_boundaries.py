@@ -251,7 +251,7 @@ def test_all_exports_sorted_and_resolvable() -> None:
 
     assert cprlib.CprBuffer is cprlib.lowlevel.CprBuffer
     assert cprlib.verify_cpr_container is cprlib.lowlevel.verify_cpr_container
-    assert cprlib.__version__ == "0.4.0"
+    assert cprlib.__version__ == "0.4.1"
 
 
 def test_cprlib_function_size_and_parameter_limits() -> None:

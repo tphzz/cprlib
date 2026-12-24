@@ -107,9 +107,11 @@ from ._parsing.records import (
 )
 from ._parsing.settings import extract_session_settings, locate_arrange_setup
 from ._parsing.window_view import (
+    MixerScrollSpan,
     WindowEntrySpan,
     WindowLayoutSpan,
     extract_window_view,
+    scan_mixer_scroll_spans,
     scan_project_layouts_workspaces,
     scan_window_layouts_section,
 )
@@ -224,6 +226,7 @@ __all__ = [
     "InsertBlueprint",
     "LinkGroupBlueprint",
     "MasterChannelBlueprint",
+    "MixerScrollSpan",
     "SendBlueprint",
     "WindowEntrySpan",
     "WindowLayoutSpan",
@@ -330,6 +333,7 @@ __all__ = [
     "scan_archive_structure",
     "scan_archive_track_spans",
     "scan_arrangement_structure",
+    "scan_mixer_scroll_spans",
     "scan_project_layouts_workspaces",
     "scan_window_layouts_section",
     "section_for_offset",
